@@ -9,7 +9,9 @@ import json
 import sqlite3
 from pathlib import Path
 
-from .adapters import _deep_texts, iso, now_ms
+from .adapters import now_ms
+from .transcript_text import nested_text
+from .turn_stream import iso
 from .turns import Turn, tool_desc
 
 
@@ -88,9 +90,7 @@ def read_new(path: Path, st: dict, idle_sec: float = 45, force: bool = False, no
                 d = _j(r["data"])
                 typ = str(r["type"] or d.get("type") or "").lower()
                 role = "user" if "user" in typ else ("assistant" if ("assistant" in typ or "agent" in typ) else "")
-                out: list = []
-                _deep_texts(d, out)
-                msgs.append({"sid": r["session_id"], "t": int(r["time_created"]), "role": role, "text": "\n".join(out),
+                msgs.append({"sid": r["session_id"], "t": int(r["time_created"]), "role": role, "text": nested_text(d),
                              "tools": [], "done": d.get("completed") or (role == "assistant")})
         else:
             return [], {"pending_min": None, "max_seen": since, "version": ""}

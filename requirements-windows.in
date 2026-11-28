@@ -1,0 +1,6 @@
+-r requirements.txt
+pywebview>=5
+pythonnet
+colorama
+pywin32>=311
+sherpa-onnx==2.0.1

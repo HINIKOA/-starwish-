@@ -253,9 +253,8 @@ def main():
     check("保存后旧 Key 不丢", config.load_config()["providers"][0]["api_key"] == KEY and config.load_config()["llm"]["api_key"] == KEY)
 
     # ---------- 单文件版 星愿记忆-windows-amd64.exe ----------
-    import shutil as _sh, zipfile as _zf, importlib.util as _iu
-    spec = _iu.spec_from_file_location("bw", ROOT / "tools" / "build_windows.py")
-    bw = _iu.module_from_spec(spec); spec.loader.exec_module(bw)
+    import shutil as _sh, zipfile as _zf
+    from tools import build_windows as bw
     tr = bw.make_trailer(123, 456, "0.9.0-abcdef1234")
     check("尾部固定 64 字节且以魔数开头", len(tr) == 64 and tr[:8] == bw.MAGIC)
     check("单文件名为 星愿记忆-windows-amd64.exe", bw.ONEFILE_NAME == "星愿记忆-windows-amd64.exe")

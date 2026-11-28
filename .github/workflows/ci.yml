@@ -50,7 +50,40 @@ jobs:
           STARWISH_GRAPHFLOW_CODEX_TEST: "0"
         run: |
           set -euo pipefail
-          python -B -X utf8 -m unittest tests.test_skill_approval tests.test_codex_skill_review tests.test_codex_precompact tests.test_codex_session_memory tests.test_scoped_memory tests.test_recall_quality tests.graphflow_codex_test
+          python -B -X utf8 -m unittest \
+            tests.test_skill_approval tests.test_codex_skill_review tests.test_codex_capture \
+            tests.test_codex_precompact tests.test_codex_session_memory tests.test_scoped_memory \
+            tests.test_recall_quality tests.test_preset_categories tests.graphflow_codex_test \
+            tests.test_windows_build_lock tests.test_watch_sources
           python -B -X utf8 tests/watch_test.py
           python -B -X utf8 tests/fusion_test.py
           python -B -X utf8 tests/smoke_test.py
+
+  windows-runtime:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+      - name: Install uv
+        run: python -m pip install uv==0.11.26
+      - name: Build locked runtime and import with its embedded Python
+        shell: pwsh
+        run: |
+          $code = @'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from tools.build_windows import runtime, runtime_inputs
+
+          with TemporaryDirectory(prefix="starwish-ci-runtime-") as directory:
+              root = Path(directory)
+              cache = root / "cache"
+              cache.mkdir()
+              runtime(cache, root)
+              runtime_inputs(root / "runtime")
+          '@
+          python -B -X utf8 -c $code

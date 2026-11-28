@@ -56,7 +56,8 @@ class GraphFlowEngineTest(unittest.TestCase):
                 build_windows.voice_assets(source)
             (source / names[1]).write_bytes(b"y" * 1001)
             (source / "private.txt").write_bytes(b"not a model")
-            with patch.object(models, "install") as installer:
+            expected = {name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in names}
+            with patch.object(models, "install") as installer, patch.object(build_windows, "VOICE_SHA256", expected):
                 build_windows.voice_models(out, build_windows.voice_assets(source))
                 installer.assert_not_called()
             result = out / "models" / "voice"

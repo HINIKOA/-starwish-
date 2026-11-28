@@ -5,43 +5,31 @@
                                   references/ templates/ scripts/ assets/   辅助文件
 操作：create / patch（模糊匹配热补丁）/ edit（整篇重写）/ archive（归档=变暗，不硬删）/ restore /
       write_file / remove_file / rollback（回到任意版本）
-每次修改：原子写入 → 安全扫描（不通过自动回滚或转主人批准）→ 记 `skill_change` 事件（前/后全文）→ 更新使用统计。
+内容写入：预检安全扫描 → 原子写入 → 记 `skill_change` 事件（前/后全文）及使用统计。
 """
 from __future__ import annotations
 
-import json
-import math
-import os
 import re
-import shutil
-import tempfile
 import threading
 import time
-import uuid
-from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from .. import config
-from ..db import estimate_tokens, log_event, tokenize
+from ..db import log_event
 from . import guard
-from .fuzzy import fuzzy_find_and_replace
+from .skill_catalog import SkillCatalog
+from .skill_change_policy import ARCHIVE_ACTIONS, admit
+from .skill_edits import FileEdit, PatchMismatch, safe_target
+from .skill_format import SkillError, make_skill_md, normalize_newlines, parse_frontmatter, validate_content, validate_name
+from .skill_history import find_revision, history
+from .skill_pending import PendingQueue
+from .skill_snapshots import RestorePlan, SkillMoveConflict, move_skill, skill_move_target, snapshot as _snapshot
+from .skill_storage import atomic_write
+from .skill_usage import UsageStore
 
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-MAX_NAME = 64
-MAX_DESC = 300
-MAX_CONTENT = 100_000
-MAX_FILE = 1_048_576
-SUBDIRS = {"references", "templates", "scripts", "assets"}
-_FM_END = re.compile(r"\n---\s*\n")
 LOCK = threading.RLock()
-
-SOURCE_TITLES = {"owner": "主人", "panel": "面板", "mcp": "MCP·AI", "review": "后台巡检", "api": "API", "import": "导入",
-                 "rollback": "回滚", "approve": "批准待审", "command": "对话指令"}
-
-
-class SkillError(Exception):
-    pass
-
 
 def skills_dir() -> Path:
     d = config.SOUL_DIR / "skills"
@@ -65,197 +53,36 @@ def _pending_path() -> Path:
 
 # ---------------- 工具函数 ----------------
 
-def atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def _read_json(p: Path, default):
-    try:
-        return json.loads(p.read_text("utf-8"))
-    except Exception:
-        return default
-
-
-def parse_frontmatter(content: str) -> tuple[dict, str]:
-    content = (content or "").lstrip("\ufeff")
-    if not content.startswith("---"):
-        return {}, content
-    m = _FM_END.search(content[3:])
-    if not m:
-        return {}, content
-    raw, body = content[3:m.start() + 3], content[m.end() + 3:]
-    try:
-        import yaml  # type: ignore
-        fm = yaml.safe_load(raw) or {}
-        if not isinstance(fm, dict):
-            fm = {}
-    except Exception:
-        fm = {}
-        for ln in raw.splitlines():
-            if ":" in ln and not ln.startswith((" ", "\t", "-")):
-                k, v = ln.split(":", 1)
-                fm[k.strip()] = v.strip().strip("'\"")
-    return fm, body
-
-
-def validate_name(name: str) -> None:
-    if not name:
-        raise SkillError("技能名不能为空")
-    if len(name) > MAX_NAME or not NAME_RE.match(name):
-        raise SkillError(f"技能名「{name}」不合法：只能用小写字母、数字、- _ .，以字母或数字开头，最长 {MAX_NAME}")
-
-
-def validate_content(content: str) -> dict:
-    if not (content or "").strip():
-        raise SkillError("SKILL.md 内容为空")
-    if len(content) > MAX_CONTENT:
-        raise SkillError(f"SKILL.md 超过 {MAX_CONTENT} 字符，请把细节拆到 references/")
-    if not content.lstrip("\ufeff").startswith("---"):
-        raise SkillError("SKILL.md 必须以 YAML 头（---）开始，至少包含 name 和 description")
-    fm, body = parse_frontmatter(content)
-    if not fm:
-        raise SkillError("YAML 头没有闭合或无法解析")
-    for k in ("name", "description"):
-        if not str(fm.get(k) or "").strip():
-            raise SkillError(f"YAML 头必须包含 {k}")
-    if len(str(fm["description"])) > MAX_DESC:
-        raise SkillError(f"description 最长 {MAX_DESC} 字（一句话：什么时候用 + 做什么），细节写进正文")
-    if not body.strip():
-        raise SkillError("YAML 头之后必须有正文（步骤、注意事项……）")
-    return fm
-
-
-def make_skill_md(name: str, description: str, body: str, tags=None, extra: dict | None = None) -> str:
-    lines = ["---", f"name: {name}", f"description: {json.dumps(description, ensure_ascii=False)}"]
-    if tags:
-        lines.append("tags: [" + ", ".join(json.dumps(t, ensure_ascii=False) for t in tags) + "]")
-    for k, v in (extra or {}).items():
-        lines.append(f"{k}: {json.dumps(v, ensure_ascii=False)}")
-    lines += ["---", "", body.strip(), ""]
-    return "\n".join(lines)
 
 
 # ---------------- 查找 ----------------
 
-def _iter_skill_mds(root: Path):
-    for p in sorted(root.rglob("SKILL.md")):
-        rel = p.relative_to(root).parts
-        if any(x.startswith(".") for x in rel[:-1]):
-            continue
-        yield p
-
-
-def find(name: str, include_archived: bool = False) -> Path | None:
-    roots = [skills_dir()] + ([archive_dir()] if include_archived else [])
-    for root in roots:
-        for p in _iter_skill_mds(root):
-            if p.parent.name == name or p.parent.relative_to(root).as_posix() == name:
-                return p.parent
-    return None
 
 
 def _is_archived(d: Path) -> bool:
-    try:
-        d.relative_to(archive_dir())
-        return True
-    except ValueError:
-        return False
+    return d.is_relative_to(archive_dir())
 
 
 # ---------------- 使用统计 & 亮度 ----------------
 
-def _usage() -> dict:
-    return _read_json(_usage_path(), {})
-
-
-def _save_usage(u: dict) -> None:
-    atomic_write(_usage_path(), json.dumps(u, ensure_ascii=False, indent=1))
-
-
-def set_usage(name: str, **fields) -> None:
-    with LOCK:
-        u = _usage()
-        u.setdefault(name, {"created_at": time.time()}).update(fields)
-        _save_usage(u)
-
-
-def bump(name: str, field: str, n: int = 1, **extra) -> None:
-    with LOCK:
-        u = _usage()
-        r = u.setdefault(name, {"created_at": time.time()})
-        r[field] = int(r.get(field, 0)) + n
-        if field in ("views", "injections", "good", "bad"):
-            r["last_used"] = time.time()
-        r.update(extra)
-        _save_usage(u)
-
-
-def brightness(rec: dict, now: float | None = None) -> float:
-    """技能亮度：和星星一样随时间变暗、被使用会变亮；好评加成、差评减成。永不低于 0.08。"""
-    now = now or time.time()
-    cfg = config.load_config()["memory"]
-    ref = max(rec.get("created_at") or 0, rec.get("last_used") or 0, rec.get("updated_at") or 0)
-    decay = 0.5 ** (max(0.0, now - ref) / 86400 / max(0.1, float(cfg.get("half_life_days", 30))))
-    use = int(rec.get("views", 0)) + int(rec.get("injections", 0))
-    fb = 1 + 0.15 * int(rec.get("good", 0)) - 0.1 * int(rec.get("bad", 0))
-    b = decay * (1 + math.log(1 + use)) * max(0.3, fb)
-    return round(min(3.0, max(float(cfg.get("brightness_floor", 0.08)), b)), 4)
+_usage_store = UsageStore(_usage_path, LOCK)
+_usage = _usage_store.read
+set_usage = _usage_store.set
+bump = _usage_store.bump
+_catalog = SkillCatalog(skills_dir, archive_dir, _usage)
+find = _catalog.find
+list_skills = _catalog.list
+relevant = _catalog.relevant
+scoped_contents = _catalog.scoped_contents
+active_content = _catalog.active_content
 
 
 # ---------------- 读 ----------------
 
-def _info(d: Path, usage: dict | None = None, full: bool = False) -> dict:
-    content = (d / "SKILL.md").read_text("utf-8-sig")
-    fm, body = parse_frontmatter(content)
-    root = archive_dir() if _is_archived(d) else skills_dir()
-    rel = d.relative_to(root).as_posix()
-    name = d.name
-    u = (usage if usage is not None else _usage()).get(name, {})
-    tags = fm.get("tags") or []
-    if isinstance(tags, str):
-        tags = [t.strip() for t in tags.split(",") if t.strip()]
-    out = {"name": name, "path": rel, "category": rel.split("/")[0] if "/" in rel else "",
-           "description": str(fm.get("description", "")), "tags": tags, "archived": _is_archived(d),
-           "created_by": u.get("created_by", "owner"), "views": u.get("views", 0), "injections": u.get("injections", 0),
-           "patches": u.get("patches", 0), "good": u.get("good", 0), "bad": u.get("bad", 0),
-           "created_at": u.get("created_at"), "updated_at": u.get("updated_at"), "last_used": u.get("last_used"),
-           "brightness": brightness(u) if u else 1.0, "tokens": estimate_tokens(content), "pinned": bool(u.get("pinned"))}
-    if full:
-        out["content"] = content
-        out["body"] = body
-        out["frontmatter"] = fm
-        out["files"] = sorted(p.relative_to(d).as_posix() for sd in SUBDIRS if (d / sd).exists()
-                              for p in (d / sd).rglob("*") if p.is_file())
-    return out
-
-
-def list_skills(include_archived: bool = False) -> list[dict]:
-    u = _usage()
-    out = [_info(p.parent, u) for p in _iter_skill_mds(skills_dir())]
-    if include_archived:
-        out += [_info(p.parent, u) for p in _iter_skill_mds(archive_dir())]
-    out.sort(key=lambda x: (x["archived"], -x["brightness"], x["name"]))
-    return out
-
-
 def view(name: str, bump_view: bool = True) -> dict:
-    d = find(name, include_archived=True)
-    if not d:
-        raise KeyError(f"技能 {name} 不存在")
-    info = _info(d, full=True)
+    info = _catalog.view(name)
     if bump_view and not info["archived"]:
-        bump(d.name, "views")
+        bump(info["name"], "views")
     return info
 
 
@@ -263,7 +90,7 @@ def read_file(name: str, file_path: str) -> str:
     d = find(name, include_archived=True)
     if not d:
         raise KeyError(f"技能 {name} 不存在")
-    t = _safe_target(d, file_path)
+    t = safe_target(d, file_path)
     if not t.exists():
         raise KeyError(f"文件 {file_path} 不存在")
     return t.read_text("utf-8", errors="replace")
@@ -271,180 +98,83 @@ def read_file(name: str, file_path: str) -> str:
 
 # ---------------- 相关度（给注入用） ----------------
 
-def relevant(query: str, k: int = 5, min_score: float = 0.12) -> list[tuple[float, dict]]:
-    q = set(tokenize(query or ""))
-    if not q:
-        return []
-    out = []
-    for s in list_skills():
-        toks = set(tokenize(" ".join([s["name"].replace("-", " "), s["description"], " ".join(s["tags"])])))
-        if not toks:
-            continue
-        hit = len(q & toks)
-        if not hit:
-            continue
-        score = hit / math.sqrt(len(toks) * max(1, min(len(q), 12)))
-        score *= 1 + 0.2 * min(1.0, s["brightness"] / 1.5)
-        if score >= min_score:
-            out.append((round(score, 4), s))
-    out.sort(key=lambda x: -x[0])
-    return out[:k]
 
 
 # ---------------- 待审（主人批准） ----------------
 
-def list_pending() -> list[dict]:
-    return _read_json(_pending_path(), [])
-
-
-@contextmanager
-def _pending_lock():
-    # HTTP and MCP can stage changes from separate processes in the same soul.
-    with LOCK, _pending_path().with_suffix(".lock").open("a+b") as lock:
-        if os.name == "nt":
-            import msvcrt
-
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        yield
-    # Closing the handle releases the lock on both platforms.
-
-
-def _write_pending(items: list[dict]) -> None:
-    atomic_write(_pending_path(), json.dumps(items, ensure_ascii=False, indent=1))
+_pending = PendingQueue(_pending_path, LOCK, atomic_write)
+list_pending = _pending.read
+_pending_lock = _pending.locked
 
 
 def _stage(op: dict, reason: str, scan: dict | None, source: str) -> dict:
-    with _pending_lock():
-        items = list_pending()
-        rec = {"id": uuid.uuid4().hex[:8], "op": op, "reason": reason, "scan": scan, "source": source, "created_at": time.time()}
-        items.append(rec)
-        _write_pending(items)
-    log_event("skill_staged", id=rec["id"], action=op.get("action"), name=op.get("name"), reason=reason, source=source)
+    rec = _pending.stage(op, reason, scan, source)
+    _audit_stage(rec, reason=reason)
     return rec
 
 
-def stage_codex_review(operations: list[dict], *, workspace: str, session_id: str, batch: str, authorize) -> int:
-    """Publish the scoped batch atomically, regardless of the generic auto-approval setting."""
-    if not operations:
-        return 0
-    with _pending_lock():
-        if not authorize():
-            return 0
-        items = list_pending()
-        if any(rec.get("review_batch") == batch for rec in items):
-            return 0
-        operations = [op for op in operations if not any(
-            rec.get("source") == "review:codex" and rec.get("workspace") == workspace and rec.get("op") == op
-            for rec in items)]
-        now = time.time()
-        new = [{"id": uuid.uuid4().hex[:8], "op": op, "reason": "Codex 工作区巡检，需主人批准",
-                "scan": None, "source": "review:codex", "created_at": now, "review_batch": batch,
-                "workspace": workspace, "session_id": session_id} for op in operations]
-        if new:
-            _write_pending(items + new)
-    for rec in new:
-        log_event("skill_staged", id=rec["id"], action=rec["op"]["action"], name=rec["op"]["name"],
-                  source="review:codex", review_batch=batch)
+def _audit_stage(record: dict, **details) -> None:
+    op = record["op"]
+    log_event("skill_staged", id=record["id"], action=op.get("action"), name=op.get("name"),
+              source=record["source"], **details)
+
+
+def stage_codex_review(operations: list[dict], *, workspace: str, session_id: str, batch: str, authorize,
+                       before_replace=None) -> int:
+    new = _pending.stage_codex(operations, workspace=workspace, session_id=session_id, batch=batch,
+                               authorize=authorize, before_replace=before_replace)
+    for record in new:
+        _audit_stage(record, review_batch=batch)
     return len(new)
 
 
 def decide_pending(pid: str, approve: bool) -> dict:
-    with _pending_lock():
-        items = list_pending()
-        rec = next((x for x in items if x["id"] == pid), None)
-        if rec is None:
-            raise KeyError("待审项不存在")
-        rest = [x for x in items if x is not rec]
-        name = rec["op"].get("name")
-        if not approve:
-            _write_pending(rest)
-            log_event("skill_pending_reject", id=pid, name=name)
-            return {"success": True, "rejected": True}
-        if rec.get("status") == "applying":
-            return {"success": False, "message": "上次批准结果未确认，请先检查技能历史，避免重复应用"}
+    return _pending.decide(pid, approve, apply=_apply_pending, audit=log_event)
 
-        # A crash after the skill write must not replay the same operation.
-        rec["status"] = "applying"
-        rec.pop("last_error", None)
-        _write_pending(items)
-        try:
-            can_apply = True
-            if rec.get("source") == "review:codex":
-                from .codex_review import approval_allowed
 
-                can_apply = approval_allowed(rec)
-            if can_apply:
-                result = manage(**rec["op"], source="approve", trust="owner",
-                                note=f"批准待审 {pid}（来自 {rec['source']}）", _bypass_gate=True)
-            else:
-                result = {"success": False, "message": "该巡检的工作区授权或技能归属已变更"}
-        except Exception as ex:
-            log_event("skill_pending_uncertain", id=pid, name=name, error_type=type(ex).__name__)
-            return {"success": False, "message": "批准过程被中断，请检查技能历史。待审项已保留，不能直接重试"}
-        if not result.get("success"):
-            rec["status"] = "failed"
-            rec["last_error"] = result.get("message") or "技能未能应用"
-            _write_pending(items)
-            log_event("skill_pending_failed", id=pid, name=name)
-            return {"success": False, "message": rec["last_error"]}
-        _write_pending(rest)
-        log_event("skill_pending_approve", id=pid, name=name)
-        return result
+def _apply_pending(record: dict) -> dict:
+    source = record["source"]
+    op = record["op"]
+    if source == "review:codex":
+        from .codex_review import approval_allowed
+
+        if not approval_allowed(record):
+            return {"success": False, "message": "该巡检的工作区授权或技能归属已变更"}
+        field = "content" if op["action"] == "create" else "new_string"
+        op = {**op, field: normalize_newlines(op[field])}
+    return manage(**op, source="approve", trust="owner",
+                  note=f"批准待审 {record['id']}（来自 {source}）", _bypass_gate=True)
 
 
 # ---------------- 写 ----------------
 
-def _safe_target(d: Path, file_path: str) -> Path:
-    fp = (file_path or "").replace("\\", "/").strip("/")
-    parts = Path(fp).parts
-    if not fp or ".." in parts:
-        raise SkillError("路径不合法（不允许 ..）")
-    if parts == ("SKILL.md",):
-        return d / "SKILL.md"
-    if parts[0] not in SUBDIRS or len(parts) < 2:
-        raise SkillError(f"辅助文件必须放在 {', '.join(sorted(SUBDIRS))} 之一下面，例如 references/notes.md")
-    t = (d / fp).resolve()
-    if not str(t).startswith(str(d.resolve())):
-        raise SkillError("路径越界")
-    return t
-
-
-def _snapshot(d: Path | None) -> dict:
-    """技能目录全部文本文件 → {相对路径: 内容}（用于前后对比与回滚）。"""
-    if not d or not d.exists():
-        return {}
-    out = {}
-    for p in sorted(d.rglob("*")):
-        if p.is_file() and p.stat().st_size <= MAX_FILE:
-            try:
-                out[p.relative_to(d).as_posix()] = p.read_text("utf-8")
-            except UnicodeDecodeError:
-                out[p.relative_to(d).as_posix()] = "（二进制文件）"
-    return out
-
-
-def _restore_snapshot(d: Path, snap: dict) -> None:
-    if d.exists():
-        for p in sorted(d.rglob("*"), reverse=True):
-            rel = p.relative_to(d).as_posix()
-            if p.is_file() and rel not in snap:
-                p.unlink()
-    for rel, text in snap.items():
-        if text != "（二进制文件）":
-            atomic_write(d / rel, text)
 
 
 def _log(action: str, name: str, before: dict, after: dict, source: str, note: str = "", **extra) -> int:
-    rev = int(_usage().get(name, {}).get("rev", 0)) + 1
-    set_usage(name, rev=rev, updated_at=time.time())
+    rev = _usage_store.reserve_revision(name)
     log_event("skill_change", action=action, name=name, rev=rev, source=source, note=note or "",
               before=before, after=after, **extra)
     return rev
+
+
+def _protected_skill(name: str) -> bool:
+    directory = find(name)
+    if directory is None:
+        return False
+    # Usage is keyed by basename, so it cannot prove ownership of a qualified alias.
+    return directory.name != name or _usage().get(directory.name, {}).get("created_by") != "agent"
+
+
+def _admit_or_stage(op: dict, cfg: dict, ctx: ChangeContext) -> dict | None:
+    policy = admit(cfg, op["action"], owner=ctx.trust == "owner" or ctx.bypass_gate,
+                   owner_skill=lambda: _protected_skill(op["name"]))
+    if policy.denied:
+        return {"success": False, "message": policy.denied}
+    if policy.approval:
+        rec = _stage(op, policy.approval, None, ctx.source)
+        return {"success": True, "staged": True, "pending_id": rec["id"],
+                "message": f"已提交主人批准（待审 {rec['id']}）：{policy.approval}"}
+    return None
 
 
 def manage(action: str, name: str, content: str | None = None, category: str | None = None,
@@ -457,198 +187,172 @@ def manage(action: str, name: str, content: str | None = None, category: str | N
     op = {"action": action, "name": name, "content": content, "category": category, "old_string": old_string,
           "new_string": new_string, "replace_all": replace_all, "file_path": file_path, "file_content": file_content}
     op = {k: v for k, v in op.items() if v not in (None, False)}
-    if trust != "owner" and not _bypass_gate:
-        if not cfg.get("enabled", True):
-            return {"success": False, "message": "自进化已在设置中关闭，AI 不能修改技能"}
-        reason = ""
-        if action in ("archive", "delete") and find(name) and _usage().get(name, {}).get("created_by") != "agent":
-            reason = "AI 想归档主人创建的技能，需要主人批准"
-        elif cfg.get("approval", "auto") == "always":
-            reason = "设置为「AI 的所有技能修改都需主人批准」"
-        if reason:
-            rec = _stage(op, reason, None, source)
-            return {"success": True, "staged": True, "pending_id": rec["id"], "message": f"已提交主人批准（待审 {rec['id']}）：{reason}"}
+    ctx = ChangeContext(source, trust, note, _bypass_gate)
     with LOCK:
+        pending = _admit_or_stage(op, cfg, ctx)
+        if pending is not None:
+            return pending
         try:
-            return _manage(action, name, content, category, old_string, new_string, replace_all, file_path,
-                           file_content, source, trust, note, op, cfg, _bypass_gate)
+            return _manage(op, ctx)
+        except PatchMismatch as e:
+            return {"success": False, "message": str(e), "file_preview": e.preview}
         except SkillError as e:
             return {"success": False, "message": str(e)}
 
 
-def _scan_or_stage(d: Path, before: dict, op: dict, source: str, trust: str, bypass: bool):
-    """写入后扫描。返回 None（放行）或结果 dict（已回滚/已转待审）。"""
-    scan = guard.scan_files({k: v for k, v in _snapshot(d).items()})
-    decision = "allow" if bypass else guard.decide(scan, trust)
+@dataclass(frozen=True)
+class ChangeContext:
+    source: str
+    trust: str
+    note: str
+    bypass_gate: bool
+
+
+def _write_if_allowed(d: Path, before: dict, edit: FileEdit, op: dict, ctx: ChangeContext) -> tuple[dict | None, str]:
+    # Match the newline normalization of the file snapshot without exposing an unapproved edit.
+    relative = (edit.target.parent.resolve().relative_to(d.resolve()) / edit.target.name).as_posix()
+    candidate = before | {relative: normalize_newlines(edit.text)}
+    scan = guard.scan_files(dict(sorted(candidate.items())))
+    decision = "allow" if ctx.bypass_gate else guard.decide(scan, ctx.trust)
+    verdict = scan["verdict"]
     if decision == "allow":
-        return None, scan
-    # 回滚写入
-    if before:
-        _restore_snapshot(d, before)
-    else:
-        shutil.rmtree(d, ignore_errors=True)
+        atomic_write(edit.target, edit.text)
+        return None, verdict
     if decision == "ask":
-        rec = _stage(op, "安全扫描发现危险内容，需主人确认", scan, source)
+        rec = _stage(op, "安全扫描发现危险内容，需主人确认", scan, ctx.source)
         return {"success": True, "staged": True, "pending_id": rec["id"], "scan": scan,
-                "message": f"安全扫描判定为 dangerous，已转主人批准（待审 {rec['id']}）\n" + guard.report(scan)}, scan
-    return {"success": False, "scan": scan, "message": "安全扫描未通过，已回滚\n" + guard.report(scan)}, scan
+                "message": f"安全扫描判定为 dangerous，已转主人批准（待审 {rec['id']}）\n" + guard.report(scan)}, verdict
+    return {"success": False, "scan": scan, "message": "安全扫描未通过，未写入\n" + guard.report(scan)}, verdict
 
 
-def _manage(action, name, content, category, old_string, new_string, replace_all, file_path, file_content,
-            source, trust, note, op, cfg, bypass):
-    created_by = "owner" if trust == "owner" else ("agent" if trust == "agent-created" else trust)
+def _create(op: dict, ctx: ChangeContext) -> dict:
+    name, category = op["name"], op.get("category")
+    validate_name(name)
+    if category:
+        validate_name(category)
+    if find(name, include_archived=True):
+        raise SkillError(f"技能 {name} 已存在（归档的也算），请用 patch 修改或换个名字")
+    content = op.get("content") or ""
+    fm = validate_content(content)
+    if str(fm.get("name")) != name:
+        content = re.sub(r"(?m)^name:\s*.*$", f"name: {name}", content, count=1)
+    d = skills_dir() / (category or "") / name
+    edit = FileEdit(d / "SKILL.md", content, "SKILL.md")
+    blocked, verdict = _write_if_allowed(d, _snapshot(d), edit, op, ctx)
+    if blocked is not None:
+        return blocked
+    set_usage(name, created_at=time.time(), created_by="agent" if ctx.trust == "agent-created" else ctx.trust)
+    rev = _log("create", name, {}, _snapshot(d), ctx.source, ctx.note, scan=verdict)
+    return {"success": True, "message": f"已创建技能 {name}（r{rev}）", "rev": rev, "scan": verdict}
+
+
+def _edit(d: Path, before: dict, op: dict, ctx: ChangeContext) -> dict:
+    action, name = op["action"], op["name"]
+    edit = FileEdit.write(d, op) if action == "write_file" else FileEdit.patch(d, op)
+    blocked, verdict = _write_if_allowed(d, before, edit, op, ctx)
+    if blocked is not None:
+        return blocked
+    after = _snapshot(d)
+    if action == "write_file":
+        rev = _log(action, name, before, after, ctx.source, ctx.note, file=edit.label)
+        return {"success": True, "message": f"已写入 {name}/{edit.label}（r{rev}）", "rev": rev}
+    bump(name, "patches")
+    rev = _log(action, name, before, after, ctx.source, ctx.note, strategy=edit.strategy, scan=verdict)
+    return {"success": True, "message": f"已修补 {name} 的 {edit.label}（{edit.count} 处，匹配策略 {edit.strategy}，r{rev}）",
+            "rev": rev, "strategy": edit.strategy}
+
+
+def _move_lifecycle(d: Path, name: str, *, archive: bool, ctx: ChangeContext) -> dict:
+    if archive == _is_archived(d):
+        return {"success": True, "message": f"技能 {name} 未归档"}
+    live, archived = skills_dir(), archive_dir()
+    source, destination = (live, archived) if archive else (archived, live)
+    before = _snapshot(d)
+    move_skill(d, source, destination)
+    if archive:
+        rev = _log("archive", name, before, before, ctx.source, ctx.note, archived=True)
+        return {"success": True, "message": f"已归档技能 {name}（可在面板恢复，r{rev}）", "rev": rev}
+    rev = _log("restore", name, before, before, ctx.source, ctx.note)
+    return {"success": True, "message": f"已恢复技能 {name}（r{rev}）", "rev": rev}
+
+
+def _remove_auxiliary(d: Path, name: str, file_path: str | None, ctx: ChangeContext) -> dict:
+    target = safe_target(d, file_path)
+    if target.name == "SKILL.md":
+        raise SkillError("不能删除 SKILL.md；不要这个技能请用 archive")
+    if not target.is_file():
+        raise SkillError(f"文件 {file_path} 不存在或不是普通文件")
+    before = _snapshot(d)
+    target.unlink()
+    rev = _log("remove_file", name, before, _snapshot(d), ctx.source, ctx.note, file=file_path)
+    return {"success": True, "message": f"已删除 {name}/{file_path}（r{rev}）", "rev": rev}
+
+
+def _manage(op: dict, ctx: ChangeContext) -> dict:
+    action, name = op["action"], op["name"]
     if action == "create":
-        validate_name(name)
-        if category:
-            validate_name(category)
-        if find(name, include_archived=True):
-            raise SkillError(f"技能 {name} 已存在（归档的也算），请用 patch 修改或换个名字")
-        fm = validate_content(content or "")
-        if str(fm.get("name")) != name:
-            content = re.sub(r"(?m)^name:\s*.*$", f"name: {name}", content, count=1)
-        d = skills_dir() / (category or "") / name
-        atomic_write(d / "SKILL.md", content)
-        blocked, scan = _scan_or_stage(d, {}, op, source, trust, bypass)
-        if blocked:
-            return blocked
-        set_usage(name, created_at=time.time(), created_by=created_by)
-        rev = _log("create", name, {}, _snapshot(d), source, note, scan=scan["verdict"])
-        return {"success": True, "message": f"已创建技能 {name}（r{rev}）", "rev": rev, "scan": scan["verdict"]}
-
-    d = find(name, include_archived=action in ("restore",))
+        return _create(op, ctx)
+    d = find(name, include_archived=action == "restore")
     if not d:
         raise SkillError(f"技能 {name} 不存在（先用 skills_list 看看有哪些）")
-    if _is_archived(d) and action not in ("restore",):
+    if _is_archived(d) and action != "restore":
         raise SkillError(f"技能 {name} 已归档，先 restore")
-    before = _snapshot(d)
-
-    if action in ("patch", "edit"):
-        if action == "edit" or (content and not old_string):
-            new_text = content or ""
-            validate_content(new_text)
-            target, label, strategy, count = d / "SKILL.md", "SKILL.md", "rewrite", 1
-        else:
-            target = _safe_target(d, file_path) if file_path else d / "SKILL.md"
-            label = file_path or "SKILL.md"
-            if not target.exists():
-                raise SkillError(f"文件 {label} 不存在")
-            if new_string is None:
-                raise SkillError("patch 需要 new_string（空字符串表示删除）")
-            old_text = target.read_text("utf-8-sig")
-            new_text, count, strategy, err = fuzzy_find_and_replace(old_text, old_string or "", new_string, replace_all)
-            if err:
-                return {"success": False, "message": err, "file_preview": old_text[:500]}
-            if label == "SKILL.md":
-                try:
-                    validate_content(new_text)
-                except SkillError as e:
-                    raise SkillError(f"这个补丁会破坏 SKILL.md 结构：{e}")
-        atomic_write(target, new_text)
-        blocked, scan = _scan_or_stage(d, before, op, source, trust, bypass)
-        if blocked:
-            return blocked
-        bump(name, "patches")
-        rev = _log(action, name, before, _snapshot(d), source, note, strategy=strategy, scan=scan["verdict"])
-        return {"success": True, "message": f"已修补 {name} 的 {label}（{count} 处，匹配策略 {strategy}，r{rev}）",
-                "rev": rev, "strategy": strategy}
-
-    if action == "write_file":
-        if file_content is None:
-            raise SkillError("write_file 需要 file_content")
-        if len(file_content.encode("utf-8")) > MAX_FILE:
-            raise SkillError("辅助文件最大 1 MiB")
-        t = _safe_target(d, file_path)
-        if t.name == "SKILL.md":
-            validate_content(file_content)
-        atomic_write(t, file_content)
-        blocked, scan = _scan_or_stage(d, before, op, source, trust, bypass)
-        if blocked:
-            return blocked
-        rev = _log(action, name, before, _snapshot(d), source, note, file=file_path)
-        return {"success": True, "message": f"已写入 {name}/{file_path}（r{rev}）", "rev": rev}
-
+    if action in ("patch", "edit", "write_file"):
+        return _edit(d, _snapshot(d), op, ctx)
     if action == "remove_file":
-        t = _safe_target(d, file_path)
-        if t.name == "SKILL.md":
-            raise SkillError("不能删除 SKILL.md；不要这个技能请用 archive")
-        if not t.exists():
-            raise SkillError(f"文件 {file_path} 不存在")
-        t.unlink()
-        rev = _log(action, name, before, _snapshot(d), source, note, file=file_path)
-        return {"success": True, "message": f"已删除 {name}/{file_path}（r{rev}）", "rev": rev}
-
-    if action in ("archive", "delete"):  # 永不硬删除：归档 = 移进 .archive/，不再注入，可随时恢复
-        rel = d.relative_to(skills_dir())
-        dest = archive_dir() / rel
-        if dest.exists():
-            shutil.rmtree(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(d), str(dest))
-        rev = _log("archive", name, before, before, source, note, archived=True)
-        return {"success": True, "message": f"已归档技能 {name}（可在面板恢复，r{rev}）", "rev": rev}
-
-    if action == "restore":
-        if not _is_archived(d):
-            return {"success": True, "message": f"技能 {name} 未归档"}
-        rel = d.relative_to(archive_dir())
-        dest = skills_dir() / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(d), str(dest))
-        rev = _log("restore", name, before, before, source, note)
-        return {"success": True, "message": f"已恢复技能 {name}（r{rev}）", "rev": rev}
+        return _remove_auxiliary(d, name, op.get("file_path"), ctx)
+    if action == "restore" or action in ARCHIVE_ACTIONS:
+        return _move_lifecycle(d, name, archive=action in ARCHIVE_ACTIONS, ctx=ctx)
 
     raise SkillError(f"未知操作 {action}（create / patch / edit / write_file / remove_file / archive / restore）")
 
 
 # ---------------- 历史 / 回滚 ----------------
 
-def history(name: str | None = None, limit: int = 100) -> list[dict]:
-    from ..core.history import diff_lines
-    p = config.EVENTS_PATH
-    if not p.exists():
-        return []
-    out = []
-    with open(p, "r", encoding="utf-8") as f:
-        for ln in f:
-            if '"skill_change"' not in ln:
-                continue
-            try:
-                e = json.loads(ln)
-            except Exception:
-                continue
-            if name and e.get("name") != name:
-                continue
-            out.append(e)
-    out = list(reversed(out))[:limit]
-    for e in out:
-        files = sorted(set(e.get("before", {})) | set(e.get("after", {})))
-        e["diff"] = {f: diff_lines(e["before"].get(f, ""), e["after"].get(f, "")) for f in files
-                     if e["before"].get(f, "") != e["after"].get(f, "")}
-        e["source_title"] = SOURCE_TITLES.get(e.get("source"), e.get("source"))
-    return out
+
+
+def _archive_activation(directory: Path):
+    archived, live = archive_dir(), skills_dir()
+    if not directory.is_relative_to(archived):
+        return None
+    skill_move_target(directory, archived, live)
+    return partial(move_skill, directory, archived, live)
+
+
+def _record_rollback(name, rev, label, source, before, published, restored) -> dict:
+    try:
+        if restored:
+            _log("restore", name, before, before, "rollback", "")
+        revision = _log("rollback", name, before, _snapshot(published), source, f"{label} r{rev}", target_rev=rev)
+    except OSError:
+        return {"success": False, "applied": True, "history_confirmed": False,
+                "message": "技能内容已回滚，但历史记录未确认。请先检查当前内容和历史，不要直接重试。"}
+    return {"success": True, "message": f"已{label} r{rev}，生成 r{revision}", "rev": revision}
 
 
 def rollback(name: str, rev: int, mode: str = "to", source: str = "panel") -> dict:
     """mode=to：回到第 rev 版之后的样子；mode=undo：撤销第 rev 版这次修改。"""
-    ev = next((e for e in history(name, 10000) if e.get("rev") == rev), None)
+    ev = find_revision(name, rev)
     if not ev:
         raise KeyError(f"找不到 {name} 的 r{rev}")
     target = ev["before"] if mode == "undo" else ev["after"]
     with LOCK:
         d = find(name, include_archived=True)
-        if not target:  # 撤销「创建」= 归档
+        if target == {} and mode == "undo" and ev.get("action") == "create":
             if d and not _is_archived(d):
                 return manage("archive", name, source="rollback", note=f"撤销 r{rev}（创建）")
             return {"success": True, "message": "无需处理"}
-        if d is None or _is_archived(d):
-            if d is not None:
-                manage("restore", name, source="rollback")
-            d = find(name) or (skills_dir() / name)
-        before = _snapshot(d)
-        _restore_snapshot(d, target)
-        validate_content((d / "SKILL.md").read_text("utf-8"))
-        r = _log("rollback", name, before, _snapshot(d), source, f"{'撤销' if mode == 'undo' else '回到'} r{rev}", target_rev=rev)
-        return {"success": True, "message": f"已{'撤销' if mode == 'undo' else '回到'} r{rev}，生成 r{r}", "rev": r}
+        if d is None:
+            validate_name(name)
+            d = skills_dir() / name
+        plan = RestorePlan.prepare(d, target)
+        try:
+            activate = _archive_activation(d)
+            published = plan.apply(atomic_write, finish=activate)
+        except SkillMoveConflict as exc:
+            return {"success": False, "message": str(exc)}
+        label = "撤销" if mode == "undo" else "回到"
+        return _record_rollback(name, rev, label, source, plan.before, published, activate is not None)
 
 
 def feedback(name: str, good: bool, comment: str = "", source: str = "owner") -> dict:
@@ -673,6 +377,10 @@ def set_pinned(name: str, pinned: bool) -> dict:
 def stats() -> dict:
     allv = list_skills(include_archived=True)
     active = [s for s in allv if not s["archived"]]
+    try:
+        pending = {"pending": len(list_pending())}
+    except SkillError as exc:
+        pending = {"pending": None, "pending_error": str(exc)}
     return {"total": len(active), "archived": len(allv) - len(active),
             "agent_created": sum(1 for s in active if s["created_by"] == "agent"),
-            "pending": len(list_pending())}
+            **pending}

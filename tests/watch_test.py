@@ -308,7 +308,8 @@ def main():
             break
         time.sleep(0.05)
     config.update_state(run_port=port)
-    check("--notify：服务在 → 直接 POST", notify.send("claude", {"session_id": "nope"}) == "sent")
+    check("--notify：服务在 → 直接 POST", notify.send("claude", {"transcript_path": str(live)}) == "sent")
+    check("--notify：服务明确拒收 → 不当成已送达", notify.send("claude", {"session_id": "nope"}) == "rejected")
     srv.should_exit = True
     src = (ROOT / "tools" / "launcher" / "onefile.c").read_text("utf-8") + (ROOT / "tools" / "launcher" / "launcher.c").read_text("utf-8")
     check("启动器：--notify 继承标准输入输出", src.count("--notify") >= 2 and "console" in src)

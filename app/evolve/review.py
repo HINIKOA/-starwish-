@@ -17,6 +17,7 @@ import time
 from .. import config
 from ..db import estimate_tokens, log_event
 from . import skills
+from .skill_storage import atomic_write
 
 SKILLS_GUIDANCE = (
     "【星愿·技能自进化】完成复杂任务（5 步以上）、修好棘手错误、或发现不显而易见的流程后，用 skill_manage(action='create') "
@@ -78,11 +79,15 @@ def _buf_path():
 
 
 def _load_buf() -> list[dict]:
-    return skills._read_json(_buf_path(), [])
+    try:
+        records = json.loads(_buf_path().read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [record for record in records if isinstance(record, dict)] if isinstance(records, list) else []
 
 
 def _save_buf(b: list[dict]) -> None:
-    skills.atomic_write(_buf_path(), json.dumps(b, ensure_ascii=False))
+    atomic_write(_buf_path(), json.dumps(b, ensure_ascii=False))
 
 
 # ---------------- 计数器 ----------------

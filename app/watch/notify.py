@@ -11,10 +11,22 @@ from __future__ import annotations
 import json
 import sys
 import threading
-import time
-import urllib.request
+
+from . import notify_transport
 
 MAX_FIELD = 20000
+_MAX_STDIN = 1024 * 1024
+_DROP = {"background_tasks", "session_crons", "tool_input", "tool_response"}
+
+
+def _json_object(raw: bytes | str) -> dict:
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _read_stdin(timeout: float = 2.0) -> dict:
@@ -26,75 +38,35 @@ def _read_stdin(timeout: float = 2.0) -> dict:
             return {}
     except Exception:
         return {}
-    box: dict = {}
+    box: list[bytes | str] = []
 
     def rd():
         try:
-            box["d"] = (s.buffer if hasattr(s, "buffer") else s).read()
-        except Exception:
-            box["d"] = b""
+            box.append(getattr(s, "buffer", s).read(_MAX_STDIN + 1))
+        except (OSError, ValueError):
+            pass
     t = threading.Thread(target=rd, daemon=True)
     t.start()
     t.join(timeout)
-    raw = box.get("d") or b""
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8", "replace")
-    raw = raw.strip()
-    if not raw:
-        return {}
-    try:
-        d = json.loads(raw)
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+    raw = box[0] if box else b""
+    return _json_object(raw) if len(raw) <= _MAX_STDIN else {}
 
 
 def _trim(d: dict) -> dict:
-    out = {}
-    for k, v in d.items():
-        if isinstance(v, str) and len(v) > MAX_FIELD:
-            v = v[-MAX_FIELD:]
-        if k in ("background_tasks", "session_crons", "tool_input", "tool_response"):
-            continue
-        out[k] = v
-    return out
-
-
-def _ports() -> list[int]:
-    from .. import config   # 只有标准库依赖
-    ports = []
-    try:
-        p = int(config.load_state().get("run_port") or 0)
-        if p:
-            ports.append(p)
-    except Exception:
-        pass
-    try:
-        p = int((config.load_raw_config().get("server") or {}).get("port") or 7860)
-        if p not in ports:
-            ports.append(p)
-    except Exception:
-        ports.append(7860)
-    return ports
+    return {key: value[-MAX_FIELD:] if isinstance(value, str) else value
+            for key, value in d.items() if key not in _DROP}
 
 
 def send(client: str, payload: dict, timeout: float = 2.0) -> str:
     body = json.dumps({"client": client, "payload": payload}, ensure_ascii=False).encode("utf-8")
-    for port in _ports():
-        try:
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/watch/notify", data=body,
-                                         headers={"Content-Type": "application/json"}, method="POST")
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # 本机，不走系统代理
-            with opener.open(req, timeout=timeout) as r:
-                if r.status == 200:
-                    return "sent"
-        except Exception:
-            continue
+    for port in notify_transport.ports():
+        receipt = notify_transport.post(port, body, timeout)
+        if receipt is not None:
+            return receipt
     from .. import config
-    d = config.soul_path("watch")
-    d.mkdir(parents=True, exist_ok=True)
-    with open(d / "inbox.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({"client": client, "payload": payload, "t": time.time()}, ensure_ascii=False) + "\n")
+    from .notify_inbox import append
+
+    append(config.soul_path("watch") / "inbox.jsonl", client, payload)
     return "inbox"
 
 
@@ -103,17 +75,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         i = argv.index("--notify")
         rest = argv[i + 1:]
-        client = rest[0] if rest and not rest[0].startswith("{") else "claude"
-        js = [a for a in rest if a.strip().startswith("{")]
-        payload = {}
-        if js:
-            try:
-                payload = json.loads(js[-1])
-            except Exception:
-                payload = {}
-        else:
-            payload = _read_stdin()
-        send(client, _trim(payload if isinstance(payload, dict) else {}))
+        client = rest[0] if rest and not rest[0].lstrip().startswith("{") else "claude"
+        raw = next((a for a in reversed(rest) if a.lstrip().startswith("{")), None)
+        send(client, _trim(_read_stdin() if raw is None else _json_object(raw)))
     except Exception:
         pass
     return 0

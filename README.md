@@ -542,13 +542,22 @@ v0.11.0 起在「设置 → 数据」：数据目录（打开目录、日志保�
 ## 十、打出 Windows 免安装版
 
 ```bash
-# 可在 Linux 上交叉构建（需要 x86_64-w64-mingw32-gcc / windres），也可在 Windows 上用 MSYS2 构建
+# 需要 Python 3.12 和 uv；可在 Linux 上用 MinGW 交叉构建，也可在 Windows 上用 MSYS2 构建
 python tools/build_windows.py            # 输出 dist/星愿记忆/
 ```
 
-脚本会：下载 Python 官方 embeddable 3.12（64 位）放进 `runtime/`；按 Windows 平台下载全部依赖的 wheel 并直接解压预装（含 pywebview 桌面窗口、pythonnet、sherpa-onnx 声纹插件）；
+脚本会：下载 Python 官方 embeddable 3.12（64 位）放进 `runtime/`；从 `requirements-windows.lock` 安装 Windows x64 依赖并强制校验哈希（含 pywebview、pythonnet、sherpa-onnx）。安装时同时检查通用锁里的版本约束，源码依赖使用单独的构建工具版本约束；
 复制程序本体、内置向量模型 bge-small-zh；预先下载宇宙之声的声纹模型；用 `tools/launcher/launcher.c` 编译带图标的 `星愿记忆.exe`（`-mwindows` 无控制台，`pythonw` + `CREATE_NO_WINDOW` 启动 `desktop.py`）。
 只有 BGE-M3（约 590MB）仍是可选的一键部署。
+
+改动依赖后先更新通用锁，再重新生成 Windows 锁；只有改动源码构建工具时才需重建构建锁。两份产物都应提交。
+
+```bash
+uv --no-config pip compile requirements-windows-build.in --python-version 3.12.10 --generate-hashes --no-annotate --output-file requirements-windows-build.lock
+uv --no-config pip compile requirements-windows.in --constraints requirements.lock --build-constraints requirements-windows-build.lock --python-version 3.12.10 --python-platform x86_64-pc-windows-msvc --generate-hashes --no-annotate --output-file requirements-windows.lock
+```
+
+`--runtime-dir` 仍可显式复用可信的现成运行包；该选项不重新按依赖锁安装。
 
 ---
 
