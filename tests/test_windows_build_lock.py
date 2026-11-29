@@ -120,7 +120,7 @@ class WindowsBuildLockTest(unittest.TestCase):
 
     def test_output_promotion_restores_previous_batch_on_rename_failure(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             portable, exe, manifest = root / "portable", root / "app.exe", root / "app.json"
             portable.mkdir()
             (portable / "marker").write_bytes(b"old folder")
