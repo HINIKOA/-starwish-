@@ -19,6 +19,7 @@ _ROLLOUT = re.compile(r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl"
 _HEAD_LIMIT = 64 * 1024
 _TAIL_LIMIT = 512 * 1024
 _MAX_PENDING = 2048
+_STAGE_BUSY_SECONDS = 0.5
 _FIELDS = "workspace, session_id, turn_id, rollout, start_byte, end_byte, fingerprint"
 _FINALIZED = """CREATE TABLE IF NOT EXISTS finalized (
     workspace TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
@@ -138,7 +139,8 @@ def stage(soul: Path, workspace: Path, codex_home: Path, event: dict, in_workspa
     if (destination.exists() or destination.is_symlink()) and not regular_file(destination):
         return False
     key = (os.path.normcase(str(workspace)), session, ref[0])
-    with closing(sqlite3.connect(destination, timeout=0.1)) as db, db:
+    with closing(sqlite3.connect(destination, timeout=_STAGE_BUSY_SECONDS)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS intents (
             workspace TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
             rollout TEXT NOT NULL, start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL,

@@ -247,6 +247,29 @@ class CodexPrecompactTest(unittest.TestCase):
         with ThreadPoolExecutor(4) as pool:
             self.assertEqual(sum(pool.map(lambda _: self.stage(), range(4))), 1)
 
+    def test_stage_waits_for_short_writer_contention_without_duplicate(self):
+        self.assertTrue(self.stage())
+        connect = sqlite3.connect
+        writing = threading.Event()
+
+        def observe_connect(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connection.set_trace_callback(lambda _: writing.set())
+            return connection
+
+        with closing(connect(self.queue)) as holder, ThreadPoolExecutor(1) as pool:
+            holder.execute("BEGIN IMMEDIATE")
+            try:
+                with patch.object(compact.sqlite3, "connect", side_effect=observe_connect):
+                    retry = pool.submit(self.stage)
+                    self.assertTrue(writing.wait(2))
+                    self.assertFalse(retry.done())
+                    time.sleep(0.15)
+            finally:
+                holder.rollback()
+            self.assertFalse(retry.result(timeout=2))
+        self.assertEqual(len(compact.pending(self.soul)), 1)
+
     def test_no_file_for_unknown_incomplete_outside_or_delegated_rollout(self):
         inside_event = self.event
         for changes in ({"cwd": str(self.root)}, {"agent_id": _ACTIVE}, {"session_id": _DONE},
