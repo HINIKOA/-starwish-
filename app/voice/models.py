@@ -26,6 +26,7 @@ from ..db import log_event
 RELEASE_BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 CAMPLUS_COMMIT = "3b5eb92b942ace929e479b6987108d291438547f"
 CAMPLUS_SHA256 = "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
+CAMPLUS_RELEASE_SHA256 = "aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2"
 PYANNOTE_COMMIT = "9403a6902bb58e3d5ae8c7e77c3422de279db2e0"
 
 MODELS = {
@@ -35,6 +36,7 @@ MODELS = {
         "path": "speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
         "size": 28281165,
         "sha256": CAMPLUS_SHA256,
+        "compatible_sha256": (CAMPLUS_RELEASE_SHA256,),
         "license": "Apache-2.0",
     },
     "segmentation": {
@@ -172,7 +174,8 @@ def _verified_payload(url: str, m: dict, name: str) -> bytes:
                 raise ValueError("压缩包里的模型缺失或大小不合法")
             with archive.extractfile(member) as stream:
                 data = stream.read()
-    if hashlib.sha256(data).hexdigest() != m["sha256"]:
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != m["sha256"] and digest not in m.get("compatible_sha256", ()):
         raise ValueError("模型 SHA-256 校验失败")
     return data
 
@@ -203,7 +206,7 @@ def _download(kind: str, vcfg: dict) -> None:
         finally:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)
-        _job(name, state="done", done=len(data), sha256=m["sha256"][:16])
+        _job(name, state="done", done=len(data), sha256=hashlib.sha256(data).hexdigest()[:16])
         log_event("voice_model_download", kind=kind, bytes=len(data))
         return
     error = "；".join(failures)[-200:]

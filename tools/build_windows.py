@@ -49,6 +49,10 @@ VOICE_SHA256 = {
     "campplus_zh_en_advanced.onnx": "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
     "pyannote_segmentation_3_0_int8.onnx": "d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d",
 }
+# The original Sherpa release and the pinned HF export of CAM++ have different bytes.
+VOICE_COMPATIBLE_SHA256 = {
+    "campplus_zh_en_advanced.onnx": {"aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2"},
+}
 
 
 def sh(*a, **kw):
@@ -128,7 +132,8 @@ def voice_assets(directory: Path) -> tuple[Path, ...]:
     files = []
     for name, expected in VOICE_SHA256.items():
         path = directory / name
-        if not path.is_file() or not _plain_runtime_path(path) or file_sha256(path) != expected:
+        allowed = {expected} | VOICE_COMPATIBLE_SHA256.get(name, set())
+        if not path.is_file() or not _plain_runtime_path(path) or file_sha256(path) not in allowed:
             raise SystemExit(f"声纹模型缺失或 SHA-256 不匹配：{name}。请提供已校验的 --voice-models-dir。")
         files.append(path)
     return tuple(files)

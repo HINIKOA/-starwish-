@@ -210,3 +210,19 @@ core.set_section(section, section + '-content', confirm=True)
             models._download("embedding", {})
         self.assertEqual(fetched, ["bad.invalid", "ok.invalid"])
         self.assertEqual(target.read_bytes(), data)
+
+    def test_voice_accepts_only_pinned_bundle_and_mirror_variants(self):
+        from tools import build_windows
+
+        for model in models.MODELS.values():
+            name = model["file"]
+            expected = {model["sha256"], *model.get("compatible_sha256", ())}
+            self.assertEqual(expected, {build_windows.VOICE_SHA256[name]}
+                             | build_windows.VOICE_COMPATIBLE_SHA256.get(name, set()))
+
+        fixture = b"verified original export"
+        meta = {"sha256": "0" * 64, "size": len(fixture),
+                "compatible_sha256": (hashlib.sha256(fixture).hexdigest(),)}
+        with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, content=fixture))) as client, \
+                patch.object(models.httpx, "stream", side_effect=lambda method, url, **_: client.stream(method, url)):
+            self.assertEqual(models._verified_payload("https://model.invalid/fixture", meta, "fixture"), fixture)
