@@ -41,7 +41,7 @@ def post(port: int, body: bytes, timeout: float) -> str | None:
         if len(data) <= _LIMIT:
             return _receipt(json.loads(data))
     except (OSError, ValueError, RecursionError, http.client.HTTPException):
-        pass
+        return None
     finally:
         conn.close()
     return None
@@ -50,7 +50,8 @@ def post(port: int, body: bytes, timeout: float) -> str | None:
 def _receipt(value) -> str | None:
     if not isinstance(value, dict):
         return None
-    if value.get("ok") is True and isinstance(value.get("queued"), str):
+    queued = value.get("queued")
+    if value.get("ok") is True and isinstance(queued, str) and queued.strip():
         return "sent"
     if value.get("ok") is False and isinstance(value.get("reason"), str):
         return "rejected"

@@ -47,9 +47,10 @@ _read_dedup_lock = threading.Lock()
 
 
 class GraphFlowError(ValueError):
-    def __init__(self, message: str, status_code: int = 400):
+    def __init__(self, message: str, status_code: int = 400, *, code_status: str | None = None):
         super().__init__(message)
         self.status_code = status_code
+        self.code_status = code_status
 
 
 @contextmanager
@@ -67,13 +68,18 @@ def _workspace() -> Path:
         return selected
     value = os.environ.get("STARWISH_GRAPHFLOW_WORKSPACE", "")
     path = Path(value)
-    if not value or not path.is_absolute():
-        raise GraphFlowError("请先配置 STARWISH_GRAPHFLOW_WORKSPACE 为可信 Git 项目根目录。", 503)
+    if not value:
+        raise GraphFlowError("请传入本机 Git 项目的绝对根目录 rootDir，或配置 STARWISH_GRAPHFLOW_WORKSPACE。",
+                             503, code_status="workspace_not_configured")
+    if not path.is_absolute():
+        raise GraphFlowError("STARWISH_GRAPHFLOW_WORKSPACE 必须是本机 Git 项目的绝对根目录。",
+                             503, code_status="workspace_config_invalid")
     path = path.resolve()
     if (path == Path(path.anchor) or path == Path.home().resolve()
             or path.is_relative_to(config.SOUL_DIR) or config.SOUL_DIR == path
             or not (path / ".git").exists()):
-        raise GraphFlowError("工作区必须是独立的可信 Git 项目根目录，不能是灵魂包。", 503)
+        raise GraphFlowError("工作区必须是独立的可信 Git 项目根目录，不能是灵魂包。",
+                             503, code_status="workspace_config_invalid")
     return path
 
 
@@ -112,7 +118,8 @@ def _engine(prefix: Path | None = None) -> tuple[str, Path, str]:
     except (OSError, ValueError, KeyError, TypeError):
         version = None
     if not node or not git or version != VERSION or not entry.is_file():
-        raise GraphFlowError(f"需要 Git、Node.js 和固定版本 {PROVIDER}；请查看接入文档。", 503)
+        raise GraphFlowError(f"需要 Git、Node.js 和固定版本 {PROVIDER}；请查看接入文档。",
+                             503, code_status="graphflow_engine_unavailable")
     return node, entry.resolve(), git
 
 

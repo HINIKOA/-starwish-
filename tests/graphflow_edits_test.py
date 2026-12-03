@@ -74,7 +74,14 @@ class EditPreviewTest(unittest.TestCase):
                 db.assert_not_called()
         with patch.dict(os.environ, {"STARWISH_GRAPHFLOW_ASSISTANT": "1", "STARWISH_GRAPHFLOW_EDIT_QUEUE": "1"}), \
                 patch.object(queue, "_db") as db:
-            self.assertEqual(agent.run_tool("gf_edit", args)["state"], "preview_only")
+            with patch.object(edits.graphflow, "_engine", return_value=("node", self.root / "entry.js", "git")):
+                self.assertEqual(agent.run_tool("gf_edit", args)["state"], "preview_only")
+            unavailable = edits.GraphFlowError("fixture: missing engine", 503,
+                                               code_status="graphflow_engine_unavailable")
+            with patch.object(edits.graphflow, "_engine", side_effect=unavailable):
+                denied = agent.run_tool("gf_edit", args)
+                self.assertIn("error", denied)
+                self.assertNotIn("preview_id", denied)
             db.assert_not_called()
         with self.assertRaises(edits.GraphFlowError):
             edits.compat_preview(**{**args, "oldCode": "value = 0"})

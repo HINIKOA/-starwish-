@@ -33,7 +33,8 @@ async function loadStatus() {
   const cr = ST.codex_review || {};
   $("#emeta").innerHTML = `<span class="chip">技能 <b>${ST.total}</b></span><span class="chip">AI 自建 <b>${ST.agent_created}</b></span>
     <span class="chip">通用巡检 <b>${ST.iters_since_skill}/${ST.nudge_interval}</b></span>
-    <span class="chip">Codex 待巡检 <b>${Number(cr.pending_turns || 0)} 轮</b></span>
+    ${cr.unavailable ? '<span class="chip">Codex 状态暂不可读</span>' :
+      `<span class="chip">Codex 待巡检 <b>${Number(cr.pending_turns || 0)} 轮</b></span>`}
     ${cr.retry ? `<span class="chip">Codex 待重试 <b>${Number(cr.retry)}</b></span>` : ""}
     ${cr.uncertain ? `<span class="chip">Codex 结果待核对 <b>${Number(cr.uncertain)}</b></span>` : ""}
     ${ST.running || cr.running ? '<span class="chip"><b>巡检中…</b></span>' : ""}`;

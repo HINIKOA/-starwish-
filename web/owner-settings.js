@@ -1,16 +1,16 @@
 let tokenPrompt;
 
-function askForOwnerToken() {
+export function askForOwnerToken(readOnly = false) {
   if (tokenPrompt) return tokenPrompt;
   const dialog = document.createElement("dialog");
   dialog.className = "owner-settings-dialog";
   dialog.setAttribute("aria-labelledby", "owner-settings-title");
   dialog.innerHTML = `<form method="dialog">
     <h2 id="owner-settings-title">验证主人身份</h2>
-    <p>修改受保护的设置需要当前主人令牌。令牌不会保存。</p>
+    <p>${readOnly ? "查看已保存的密钥需要当前主人令牌。" : "修改受保护的设置需要当前主人令牌。"}令牌不会保存。</p>
     <label for="owner-settings-token">当前主人令牌</label>
     <input id="owner-settings-token" type="password" autocomplete="off" required autofocus>
-    <div class="row"><button type="button" data-cancel>取消</button><button class="primary">验证并保存</button></div>
+    <div class="row"><button type="button" data-cancel>取消</button><button class="primary">${readOnly ? "验证并显示" : "验证并保存"}</button></div>
   </form>`;
   document.body.append(dialog);
   const input = dialog.querySelector("input");

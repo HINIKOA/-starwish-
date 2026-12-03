@@ -18,11 +18,14 @@ from typing import AsyncIterator
 
 import httpx
 
-from .. import config, providers
+from .. import config, providers, upstream
 
 ENGINES = {"frame": "通用帧模式", "qwen_omni": "兼容视频接口"}
 PROTOCOLS = ("openai", "anthropic", "responses")
 MIN_VIDEO_FRAMES = 4  # 千问视频输入至少要 4 帧；不足时按多图传
+PROBE_MAX_TOKENS = 1024
+MODEL_REF_FIELDS = {"frame": "frame_model_ref", "qwen_omni": "qwen_model_ref"}
+DEFAULT_VISION = "@default"
 
 
 class EyeConfigError(ValueError):
@@ -51,13 +54,28 @@ def resolve(cfg: dict | None = None, engine: str | None = None) -> dict:
              "api_key": e.get("frame_api_key") or llm.get("api_key") or "",
              "model": e.get("frame_model") or llm.get("model") or "",
              "video_mode": "images", "audio_out": False, "voice": "", "compose": e.get("frame_compose") or "grid"}
-        if e.get("frame_model_ref"):
-            selected = providers.resolve_choice(cfg, "vision", e["frame_model_ref"])
-            # Do not send shared frames to a different provider if this choice was removed.
-            r.update({k: (selected or {}).get(k, fallback) for k, fallback in
-                      (("protocol", "openai"), ("base_url", ""), ("api_key", ""), ("model", ""))})
+    ref = e.get(MODEL_REF_FIELDS[engine]) or ""
+    default_ref = cfg.get("defaults", {}).get("vision", "")
+    model_ref = ""
+    if not ref:
+        legacy = all(r[k] for k in ("base_url", "api_key", "model"))
+        if engine == "frame" and cfg.get("providers"):
+            legacy = legacy and any(e.get(k) for k in ("frame_base_url", "frame_api_key", "frame_model"))
+        default = providers.resolve_choice(cfg, "vision", default_ref)
+        same_target = default and all(r[k] == default[k] for k in ("protocol", "base_url", "model", "api_key"))
+        if not legacy or same_target:
+            ref = DEFAULT_VISION
+    r["model_ref"] = ref
+    if ref:
+        model_ref = default_ref if ref == DEFAULT_VISION else ref
+        selected = providers.resolve_choice(cfg, "vision", model_ref)
+        # Keep the selected provider boundary even when the choice is no longer available.
+        r.update({k: (selected or {}).get(k, fallback) for k, fallback in
+                  (("protocol", "openai"), ("base_url", ""), ("api_key", ""), ("model", ""), ("provider", ""))})
+        r["audio_out"] = False
     if r["protocol"] not in PROTOCOLS:
         raise EyeConfigError(f"未知协议：{r['protocol']}")
+    r["effort"] = config.model_effort(cfg, "vision", model_ref)
     r["ready"] = bool(r["base_url"] and r["api_key"] and r["model"])
     r["timeout"] = float((cfg.get("llm") or {}).get("timeout", 120))
     return r
@@ -101,10 +119,13 @@ def _merge_history(history: list[dict]) -> list[dict]:
 
 
 def build_request(r: dict, system: str, history: list[dict], text: str, frames: list[str],
-                  max_tokens: int = 400, video: bool | None = None) -> tuple[str, dict, dict]:
+                  max_tokens: int = 400, video: bool | None = None, *,
+                  session_id: str | None = None) -> tuple[str, dict, dict]:
     """返回 (url, headers, body)。video=None 时按配置自动决定。"""
     frames = _norm_frames(frames)
     base = r["base_url"].rstrip("/")
+    effort = upstream.norm_effort(r.get("effort"))
+    reasoning = {"reasoning_effort": effort} if effort != "default" else {}
     if r["protocol"] == "anthropic":
         url = base + ("/messages" if base.endswith("/v1") else "/v1/messages")
         headers = {"x-api-key": r["api_key"], "Authorization": f"Bearer {r['api_key']}",
@@ -122,16 +143,20 @@ def build_request(r: dict, system: str, history: list[dict], text: str, frames: 
             msgs.append({"role": "assistant", "content": "（嗯）"})
         msgs.append({"role": "user", "content": content})
         body = {"model": r["model"], "max_tokens": max_tokens, "system": system, "messages": msgs, "stream": True}
+        if reasoning:
+            body["output_config"] = upstream.anthropic_effort_config(effort)
         return url, headers, body
 
     if r["protocol"] == "responses":   # OpenAI Responses：先按 Chat 格式组好，再统一转换
-        from .. import upstream
         content = [{"type": "image_url", "image_url": {"url": f}} for f in frames] + [{"type": "text", "text": text}]
         msgs = [{"role": "system", "content": system}] + [m for m in history if m.get("content")] + [{"role": "user", "content": content}]
         return upstream.build("responses", base, r["api_key"],
-                              {"model": r["model"], "messages": msgs, "stream": True, "max_tokens": max(16, max_tokens)})
+                              {"model": r["model"], "messages": msgs, "stream": True, "max_tokens": max(16, max_tokens),
+                               **reasoning},
+                              session_id=session_id)
     url = base + "/chat/completions"
     headers = {"Authorization": f"Bearer {r['api_key']}", "content-type": "application/json"}
+    headers.update(upstream.opencode_go_headers(base, session_id))
     if video is None:
         video = r.get("video_mode") == "video" and len(frames) >= MIN_VIDEO_FRAMES
     content = []
@@ -142,7 +167,7 @@ def build_request(r: dict, system: str, history: list[dict], text: str, frames: 
     content.append({"type": "text", "text": text})
     msgs = [{"role": "system", "content": system}] + [m for m in history if m.get("content")] + [{"role": "user", "content": content}]
     body = {"model": r["model"], "messages": msgs, "stream": True, "max_tokens": max_tokens,
-            "stream_options": {"include_usage": True}}
+            "stream_options": {"include_usage": True}, **reasoning}
     if r.get("audio_out"):
         body["modalities"] = ["text", "audio"]
         body["audio"] = {"voice": r.get("voice") or "Cherry", "format": "wav"}
@@ -191,23 +216,36 @@ def _parse_anthropic(obj: dict, usage: dict) -> list[dict]:
     return []
 
 
+def _output_truncated(protocol: str, obj: dict) -> bool:
+    if protocol == "responses":
+        response = obj.get("response") or obj
+        return (response.get("incomplete_details") or {}).get("reason") == "max_output_tokens"
+    if protocol == "anthropic":
+        return ((obj.get("delta") or {}).get("stop_reason") or obj.get("stop_reason")) == "max_tokens"
+    return any(choice.get("finish_reason") == "length" for choice in obj.get("choices") or [])
+
+
 async def stream(r: dict, system: str, history: list[dict], text: str, frames: list[str],
-                 max_tokens: int = 400, client: httpx.AsyncClient | None = None) -> AsyncIterator[dict]:
+                 max_tokens: int = 400, client: httpx.AsyncClient | None = None, *,
+                 session_id: str | None = None) -> AsyncIterator[dict]:
     """逐段产出 {"type":"delta"|"audio"|"error"|"done", ...}。"""
     if not r.get("ready"):
         yield {"type": "error", "message": "宇宙之眼的模型还没配置好（地址 / Key / 模型）"}
         return
     t0 = time.time()
     usage: dict = {}
+    truncated = False
     first = None
     own = client is None
     client = client or httpx.AsyncClient(timeout=r.get("timeout", 120))
     attempts = [None]
     if r["protocol"] == "openai" and r.get("video_mode") == "video" and len(_norm_frames(frames)) >= MIN_VIDEO_FRAMES:
         attempts = [True, False]  # 先按视频传，失败退回多图
+    effort = upstream.norm_effort(r.get("effort"))
+    if not session_id:
+        session_id = upstream.opencode_go_headers(r["base_url"]).get("x-opencode-session")
     tr = None
     if r["protocol"] == "responses":
-        from .. import upstream
         tr = upstream.StreamTranslator("responses", r.get("model", ""))
 
     def _resp_parts(obj: dict) -> list[dict]:
@@ -224,20 +262,27 @@ async def stream(r: dict, system: str, history: list[dict], text: str, frames: l
 
     try:
         for i, video in enumerate(attempts):
-            url, headers, body = build_request(r, system, history, text, frames, max_tokens, video)
+            url, headers, body = build_request(r, system, history, text, frames, max_tokens, video,
+                                               session_id=session_id)
             async with client.stream("POST", url, headers=headers, json=body) as resp:
                 if resp.status_code >= 400:
-                    err = (await resp.aread()).decode("utf-8", "replace")[:300]
-                    if i + 1 < len(attempts):
+                    err = (await resp.aread()).decode("utf-8", "replace")
+                    if effort != "default" and upstream.effort_rejected(resp.status_code, err):
+                        effort = "default"
+                        r = dict(r, effort=effort)
+                        attempts.insert(i + 1, video)
+                        yield {"type": "info", "message": "上游不接受当前思考等级，已按模型默认重试。"}
+                        continue
+                    if i + 1 < len(attempts) and resp.status_code in (400, 415, 422):
                         yield {"type": "info", "message": "上游不认视频格式，已改用多图重试"}
                         continue
-                    yield {"type": "error", "message": f"上游 HTTP {resp.status_code}：{err}"}
+                    yield {"type": "error", "message": f"上游 HTTP {resp.status_code}：{err[:300]}"}
                     return
                 ctype = resp.headers.get("content-type", "")
                 if "text/event-stream" not in ctype:  # 有的兼容服务忽略 stream=true
                     obj = json.loads((await resp.aread()) or b"{}")
+                    truncated = _output_truncated(r["protocol"], obj)
                     if tr is not None:
-                        from .. import upstream
                         obj = upstream.parse("responses", obj, r.get("model", ""))
                     parts = _parse_anthropic_full(obj, usage) if r["protocol"] == "anthropic" else _parse_openai(obj, usage)
                     for p in parts:
@@ -256,6 +301,7 @@ async def stream(r: dict, system: str, history: list[dict], text: str, frames: l
                             obj = json.loads(data)
                         except Exception:
                             continue
+                        truncated |= _output_truncated(r["protocol"], obj)
                         if tr is not None:
                             parts = _resp_parts(obj)
                         else:
@@ -271,7 +317,8 @@ async def stream(r: dict, system: str, history: list[dict], text: str, frames: l
     finally:
         if own:
             await client.aclose()
-    yield {"type": "done", "usage": usage, "first_ms": int(((first or time.time()) - t0) * 1000),
+    yield {"type": "done", "usage": usage, "video_sent": video is True, "output_truncated": truncated,
+           "first_ms": int(((first or time.time()) - t0) * 1000),
            "total_ms": int((time.time() - t0) * 1000)}
 
 
@@ -282,8 +329,9 @@ def _parse_anthropic_full(obj: dict, usage: dict) -> list[dict]:
 
 
 # ---------------- 能力预检：先确认模型真的能看图 ----------------
-def _png(w: int, h: int, rgb: tuple[int, int, int]) -> bytes:
-    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+def _png(w: int, h: int, rgb: tuple[int, int, int], right: tuple[int, int, int] | None = None) -> bytes:
+    row = bytes(rgb) * w if right is None else bytes(rgb) * (w // 2) + bytes(right) * (w - w // 2)
+    raw = (b"\x00" + row) * h
 
     def chunk(t, d):
         return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
@@ -292,21 +340,38 @@ def _png(w: int, h: int, rgb: tuple[int, int, int]) -> bytes:
 
 
 PROBE = "data:image/png;base64," + base64.b64encode(_png(32, 32, (230, 20, 20))).decode()
+_BLUE = "data:image/png;base64," + base64.b64encode(_png(32, 32, (20, 20, 230))).decode()
+_GRID = "data:image/png;base64," + base64.b64encode(_png(64, 32, (20, 20, 230), (230, 20, 20))).decode()
 
 
 async def preflight(r: dict, client: httpx.AsyncClient | None = None) -> dict:
-    """发一张纯红小图问颜色：答得出 = 能看图。不支持读图的模型往往不报错只会瞎答、白耗 token。"""
+    """用合成色块探测当前帧发送方式，不读取真实画面。"""
     if not r.get("ready"):
-        return {"ok": False, "reason": "未配置地址 / Key / 模型"}
+        return {"ok": False, "reason": "识图模型未配置或不可用，请在总设置启用后重新选择。"}
+    video = r["engine"] == "qwen_omni" and r["video_mode"] == "video"
+    if video and r["protocol"] != "openai":
+        return {"ok": False, "reason": "当前模型协议不支持此视频格式，请改用逐帧多图。"}
+    grid = r["engine"] == "frame" and r["compose"] == "grid"
+    frames = [_GRID] if grid else [_BLUE] * (MIN_VIDEO_FRAMES - 1 if video else 1) + [PROBE]
+    prompt = ("分镜图的右半边主要是什么颜色？" if grid else "最后一帧主要是什么颜色？") + "只回答一个颜色词。"
     text, err, done = "", "", {}
-    rr = dict(r, audio_out=False, video_mode="images")
-    async for p in stream(rr, "你是图像检测器。", [], "这张图片主要是什么颜色？只回答一个颜色词。", [PROBE], 20, client):
+    async for p in stream(dict(r, audio_out=False), "你是图像检测器。", [], prompt, frames, PROBE_MAX_TOKENS, client):
         if p["type"] == "delta":
             text += p["text"]
         elif p["type"] == "error":
             err = p["message"]
         elif p["type"] == "done":
             done = p
-    ok = (not err) and any(k in text.lower() for k in ("红", "red", "赤"))
-    reason = err or ("" if ok else f"模型没认出测试图（回答：{text.strip()[:40] or '空'}），它可能不支持读图")
-    return {"ok": ok, "reply": text.strip()[:80], "reason": reason, "first_ms": done.get("first_ms"), "checked_at": time.time()}
+    reply = text.strip()
+    color = reply.strip("。.!！\"'「」").strip().casefold()
+    reason = err
+    if not reason:
+        if done.get("output_truncated"):
+            reason = "模型输出达到上限，检测结果不确定。"
+        elif not reply:
+            reason = "模型没有返回可见文本，无法判断是否支持识图。"
+        elif color not in {"红", "红色", "red", "赤", "赤色"}:
+            reason = f"模型未答对测试图（回答：{reply[:40]}）。"
+    transport = "grid" if grid else "video" if done.get("video_sent") else "images"
+    return {"ok": not reason, "transport": transport, "fallback": bool(video and done and transport == "images"),
+            "reply": reply[:80], "reason": reason, "first_ms": done.get("first_ms"), "checked_at": time.time()}

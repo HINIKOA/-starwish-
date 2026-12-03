@@ -247,6 +247,25 @@ class CodexPrecompactTest(unittest.TestCase):
         with ThreadPoolExecutor(4) as pool:
             self.assertEqual(sum(pool.map(lambda _: self.stage(), range(4))), 1)
 
+    def test_retries_transient_sqlite_lock_but_not_other_io_errors(self):
+        insert = compact._stage_intent
+        attempts = []
+
+        def briefly_busy(*args):
+            attempts.append(args[-1])
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return insert(*args)
+
+        with patch.object(compact, "_stage_intent", side_effect=briefly_busy):
+            self.assertTrue(self.stage())
+        self.assertEqual(len(attempts), 2)
+        with patch.object(compact, "_stage_intent", side_effect=sqlite3.OperationalError("disk I/O error")) as attempt:
+            with self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O error"):
+                self.stage()
+            attempt.assert_called_once()
+        self.assertEqual(len(compact.pending(self.soul)), 1)
+
     def test_stage_waits_for_short_writer_contention_without_duplicate(self):
         self.assertTrue(self.stage())
         connect = sqlite3.connect

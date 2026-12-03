@@ -7,19 +7,20 @@ import os
 import logging
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import hmac
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import __version__, agent, archive, datasync, jobs, organize, config, core, evolve, eye, fusion, importers, maintenance, providers, semantic, stars, sync, voice
 from .embed import models as embed_models
 from .db import init_db, log_event, read_events
+from .snapshot_guard import soul_guard
 from . import graphflow, mcp_connections
 from .graphflow_routes import require_local_project, router as graphflow_router
 from .proxy import router as proxy_router
@@ -86,7 +87,10 @@ def _embed_boot() -> None:
 async def lifespan(app: FastAPI):
     config.ensure_dirs()
     init_db()
-    core.load_core()
+    try:
+        core.load_core()
+    except core.CoreCorruptError as exc:
+        log.warning("%s", exc)
     log_event("server_start", version=__version__)
     _embed_boot()
     try:
@@ -326,6 +330,7 @@ def is_owner(request: Request) -> bool:
     return host in LOOPBACK
 
 
+@soul_guard()
 def _core_view(c: dict | None = None) -> dict:
     c = c or core.load_core()
     cfg = config.masked_config().get("core", {})
@@ -433,7 +438,7 @@ class SkillOp(BaseModel):
 
 class SkillRollback(BaseModel):
     rev: int
-    mode: str = "to"
+    mode: Literal["to", "undo"] = "to"
     confirm: bool = False
 
 
@@ -510,7 +515,7 @@ def api_skill_history(name: str, limit: int = 100):
 def api_skill_rollback(name: str, req: SkillRollback):
     if not req.confirm:
         raise core.ConfirmRequiredError("回滚技能需要 confirm=true")
-    return evolve.skills.rollback(name, req.rev, "undo" if req.mode == "undo" else "to")
+    return evolve.skills.rollback(name, req.rev, req.mode)
 
 
 @app.post("/api/skills/{name}/feedback")
@@ -686,8 +691,12 @@ def api_recall(r: RecallReq):
 
 
 @app.get("/api/recall/detail/{sid}")
-def api_recall_detail(sid: int):
-    d = stars.recall_detail(sid)
+def api_recall_detail(sid: int, request: Request, evidence_id: int | None = None):
+    if evidence_id is not None and evidence_id != sid:
+        _need_owner(request)
+        d = stars.recall_source(sid, evidence_id)
+    else:
+        d = stars.recall_detail(sid)
     if not d:
         raise HTTPException(404, "星星不存在")
     return d
@@ -761,6 +770,26 @@ def providers_presets():
     return providers.PRESETS
 
 
+@app.post("/api/providers/{provider_id}/reveal-key", include_in_schema=False)
+def reveal_provider_key(provider_id: str, request: Request):
+    require_local_project(request)
+    if not request.headers.get("origin"):
+        raise HTTPException(403, "请从本机星愿页面查看密钥。")
+    if not config.secrets_unlocked():
+        raise HTTPException(423, "机密尚未解锁，请在「个人信息 → 高级安全」中解锁后重试。")
+    _need_owner(request)
+    cfg = config.load_config()
+    provider = providers.find(cfg, provider_id)
+    if provider is None and provider_id == "legacy" and not cfg["providers"] and cfg["llm"].get("base_url"):
+        provider = cfg["llm"]
+    if provider is None:
+        raise HTTPException(404, "没有找到指定的服务商。")
+    key = provider.get("api_key")
+    if not key:
+        raise HTTPException(404, "这个服务商没有保存 API 密钥。")
+    return JSONResponse({"api_key": key}, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/providers/models")
 def providers_models(body: dict):
     base, key, proto = _prov_args(body or {})
@@ -773,17 +802,20 @@ def providers_models(body: dict):
 @app.post("/api/providers/check")
 def providers_check(body: dict):
     body = body or {}
+    effort = "default"
     if body.get("role"):   # 检测某个默认模型
-        r = providers.resolve(config.load_config(), body["role"])
+        cfg = config.load_config()
+        r = providers.resolve(cfg, body["role"])
         if not r:
             raise HTTPException(400, "还没有选择这个默认模型，或它所在的服务商已关闭")
         base, key, proto, model = r["base_url"], r["api_key"], r["protocol"], r["model"]
+        effort = config.model_effort(cfg, body["role"])
     else:
         base, key, proto = _prov_args(body)
         model = body.get("model", "")
     try:
         kind = "embedding" if body.get("role") == "embed" else body.get("kind", "")
-        res = providers.check(base, key, proto, model, kind)
+        res = providers.check(base, key, proto, model, kind, effort=effort)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(400, str(e))
     log_event("provider_check", model=model or None, ok=True)
@@ -924,6 +956,9 @@ class EyeAsk(BaseModel):
 
 class EyeEngineReq(BaseModel):
     engine: Optional[str] = None
+    model_ref: Optional[str] = Field(default=None, max_length=500)
+    frame_compose: Optional[Literal["grid", "multi"]] = None
+    video_mode: Optional[Literal["video", "images"]] = None
 
 
 def _eye_owner(request: Request) -> dict:
@@ -942,13 +977,18 @@ def _eye_session(sid: str) -> dict:
         raise HTTPException(404, "找不到这次观看")
 
 
+def _eye_probe_key(r: dict) -> str:
+    return "|".join(r[k] for k in ("engine", "protocol", "base_url", "model", "model_ref", "compose", "video_mode", "effort"))
+
+
 @app.get("/api/eye/status")
 def eye_status(request: Request):
     cfg = _eye_owner(request)
     e = config.masked_config().get("eye", {})
     engines = {}
     for k, title in eye.ENGINES.items():
-        engines[k] = {**eye.engine.public_view(eye.resolve(cfg, k)), "title": title}
+        r = eye.resolve(cfg, k)
+        engines[k] = {**eye.engine.public_view(r), "title": title, "probe_key": _eye_probe_key(r)}
     pre = config.load_state().get("eye_preflight") or {}
     return {"enabled": True, "engine": e.get("engine", "frame"), "engines": engines, "settings": e,
             "vision_choices": providers.model_choices(cfg, "vision"),
@@ -959,9 +999,19 @@ def eye_status(request: Request):
 @app.post("/api/eye/preflight")
 async def eye_preflight(req: EyeEngineReq, request: Request):
     cfg = _eye_owner(request)
-    r = eye.resolve(cfg, req.engine)
+    name = req.engine or cfg["eye"]["engine"]
+    if name not in eye.ENGINES:
+        raise HTTPException(400, "未知的宇宙之眼引擎。")
+    overrides = {}
+    if req.model_ref is not None:
+        overrides[eye.engine.MODEL_REF_FIELDS[name]] = req.model_ref
+    if req.frame_compose is not None and name == "frame":
+        overrides["frame_compose"] = req.frame_compose
+    if req.video_mode is not None and name == "qwen_omni":
+        overrides["qwen_video_mode"] = req.video_mode
+    r = eye.resolve({**cfg, "eye": {**cfg["eye"], **overrides}}, name)
     res = await eye.preflight(r)
-    key = f"{r['engine']}|{r['protocol']}|{r['base_url']}|{r['model']}"
+    key = _eye_probe_key(r)
     pre = config.load_state().get("eye_preflight") or {}
     pre[key] = res
     config.update_state(eye_preflight=pre)
@@ -1126,7 +1176,7 @@ async def eye_ask(req: EyeAsk, request: Request):
         yield _sse({"type": "start", "engine": r["engine"], "model": r["model"], "frames": len(frames), "mode": req.mode})
         out, usage, fin = "", {}, {}
         tf = voice.naming.TagFilter()
-        async for p in eye.engine.stream(r, system, history, prompt, frames):
+        async for p in eye.engine.stream(r, system, history, prompt, frames, session_id=req.session):
             if p["type"] == "delta":
                 out += p["text"]
                 shown = tf.feed(p["text"])
@@ -1501,7 +1551,7 @@ async def api_agent_chat(body: dict, request: Request):
             raise HTTPException(400, "这个对话模型已不可用，请重新选择")
         cfg["llm"].update({k: r[k] for k in ("base_url", "api_key", "protocol", "model")})
     try:
-        return await run_in_threadpool(agent.chat, text, cfg)
+        return await run_in_threadpool(agent.chat, text, cfg, model_ref=ref or None)
     except ValueError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -1518,10 +1568,11 @@ def _agent_status(cfg: dict, request: Request) -> dict:
     return {"model": llm["model"] if ready else (configured or {}).get("model", ""), "model_ready": ready,
             "model_protocol": llm.get("protocol") or "openai",
             "authorized": authorized, "owner_token_required": bool(cfg["core"].get("owner_token")),
-            "model_choices": providers.model_choices(cfg, "chat") if authorized else [],
+            "model_choices": [{**m, "effort": config.model_effort(cfg, "chat", m["ref"])}
+                              for m in providers.model_choices(cfg, "chat")] if authorized else [],
             "default_model_ref": cfg["defaults"].get("chat", "") if authorized else "",
             "window": context.window(cfg), "compact_at": context.compact_threshold(cfg),
-            "effort": upstream.norm_effort(llm.get("agent_effort")),
+            "effort": config.model_effort(cfg, "chat"),
             "efforts": [[k, upstream.EFFORT_LABELS[k]] for k in upstream.EFFORTS]}
 
 

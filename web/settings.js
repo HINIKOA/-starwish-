@@ -1,4 +1,4 @@
-import { saveProtectedSettings } from "./owner-settings.js";
+import { askForOwnerToken, saveProtectedSettings } from "./owner-settings.js?v=provider-key-toggle-1";
 
 const EYE_ICON = '<svg class="ico-eye" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-0.125em"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
 // 星愿记忆 —— 设置（v0.11.0 重做）：整页设置视图（左上「← 返回」），仿 Cherry Studio：
@@ -17,6 +17,7 @@ let providerSave = Promise.resolve();
 let providerResizeObserver;
 let navFilter = "";
 let navSearchOpen = false;
+let hideProviderKey = () => {};
 
 const GROUPS = [
   ["基础", [["profile", "☺", "个人信息"], ["providers", "☁", "模型服务"], ["defaults", "◎", "默认模型"], ["embed", "✶", "本地模型"]]],
@@ -60,11 +61,14 @@ export function initSettings(ctx) {
     </div>`;
   document.body.appendChild(win);
   $("#swClose").onclick = closeSettings;
+  document.addEventListener("visibilitychange", () => { if (document.hidden) hideProviderKey(); });
+  window.addEventListener("pagehide", () => hideProviderKey());
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && settingsOpen() && !e.target.closest?.("input,textarea")) closeSettings(); });
 }
 
 export function settingsOpen() { return !$("#setWin").classList.contains("hidden"); }
 export function closeSettings() {
+  hideProviderKey();
   $("#setWin").classList.add("hidden");
   document.body.classList.remove("in-settings");
   document.querySelector('[data-panel="settings"]')?.classList.remove("on");
@@ -141,6 +145,7 @@ function renderSub() {
 function render() { renderSub(); renderMain(); }
 
 function renderMain() {
+  hideProviderKey();
   const m = $("#swMain");
   providerResizeObserver?.disconnect();
   m.className = "sv-main" + (page === "providers" ? " three" : "");
@@ -196,10 +201,10 @@ function queueSave(delay = 500) {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => C.safe(saveProviders), delay);
 }
-function saveProviders() {
+function saveProviders(extra = {}) {
   clearTimeout(saveTimer); saveTimer = null;
   const providers = cfg.providers.map(({ api_key_set, ...p }) => p);
-  const body = JSON.stringify({ providers, defaults: cfg.defaults, model_choices: cfg.model_choices });
+  const body = JSON.stringify({ providers, defaults: cfg.defaults, model_choices: cfg.model_choices, ...extra });
   providerSave = providerSave.catch(() => {}).then(async () => {
     const r = await C.api("/api/settings", { method: "PUT", body: JSON.parse(body) });
     const saved = new Map(r.providers.map((p) => [p.id, p]));
@@ -358,18 +363,21 @@ function endpointPreview(p) {
 }
 
 function detail() {
+  hideProviderKey();
   const d = $("#pvDetail"), p = cur();
   if (!p) { d.innerHTML = '<div class="sw-empty big">← 选择或添加一个服务商</div>'; return; }
   const ps = presetOf(p);
   const protocol = protocolOf(p);
+  const keyHint = p.api_key?.startsWith("****") ? p.api_key : "****";
   d.innerHTML = `
     <div class="pv-top"><input class="pv-title" id="pvName" value="${E(p.name)}" title="点击改名">
       <select id="pvProto" title="接口格式：Chat Completions / Anthropic Messages / OpenAI Responses"><option value="responses" ${protocol === "responses" ? "selected" : ""}>OpenAI Responses</option><option value="openai" ${protocol === "openai" ? "selected" : ""}>OpenAI 兼容（Chat）</option><option value="anthropic" ${protocol === "anthropic" ? "selected" : ""}>Anthropic Messages（原生）</option></select>
       <label class="switch" title="启用 / 关闭"><input type="checkbox" id="pvOn" ${p.enabled ? "checked" : ""}><span></span></label>
       <button class="icon danger" id="pvDel" title="删除这个服务商">🗑</button></div>
     <div class="f-label">API 密钥 ${ps.key_url ? `<a href="${E(ps.key_url)}" target="_blank" rel="noopener">获取密钥 ↗</a>` : ""}</div>
-    <div class="f-row"><input id="pvKey" type="password" autocomplete="off" placeholder="${p.api_key_set ? "已保存（" + E(p.api_key) + "），重新填写会覆盖" : p.preset === "ollama" ? "本机 Ollama 不需要 Key" : "粘贴 API Key"}">
-      <button class="icon" id="pvEye" title="显示 / 隐藏">${EYE_ICON}</button><button id="pvCheck" class="primary">检测</button></div>
+    <div class="f-row"><input id="pvKey" type="password" autocomplete="off" placeholder="${p.api_key_set ? "已保存（" + E(keyHint) + "），重新填写会覆盖" : p.preset === "ollama" ? "本机 Ollama 不需要 Key" : "粘贴 API Key"}">
+      <input id="pvKeyShown" type="text" class="hidden" readonly autocomplete="off" aria-label="已保存的 API 密钥">
+      <button type="button" class="icon" id="pvEye" aria-pressed="false" aria-label="显示 API 密钥" title="显示 API 密钥">${EYE_ICON}</button><button id="pvCheck" class="primary">检测</button></div>
     <div class="f-label">API 地址 ${ps.base_url && ps.base_url !== p.base_url ? '<a href="#" id="pvReset">恢复默认</a>' : ""}</div>
     <div class="f-row"><input id="pvBase" value="${E(p.base_url)}" placeholder="https://…/v1"></div>
     <div class="f-hint">预览：<code id="pvPrev">${E(endpointPreview(p))}</code></div>
@@ -389,7 +397,7 @@ function detail() {
     for (const r of SWITCHABLE) for (const ref of choicesFor(r)) if (ref.startsWith(p.id + "::")) setChoice(r, ref, false);
     selId = cfg.providers[0]?.id || ""; await saveProviders(); pageProviders($("#swMain"));
   });
-  $("#pvEye").onclick = () => { const k = $("#pvKey"); k.type = k.type === "password" ? "text" : "password"; };
+  bindProviderKeyVisibility(p);
   $("#pvKey").onchange = (e) => { const v = e.target.value.trim(); if (v) { p.api_key = v; p.api_key_set = true; queueSave(0); } };
   $("#pvBase").oninput = (e) => { p.base_url = e.target.value.trim(); $("#pvPrev").textContent = endpointPreview(p); queueSave(800); };
   if ($("#pvReset")) $("#pvReset").onclick = (e) => { e.preventDefault(); p.base_url = ps.base_url; queueSave(0); detail(); };
@@ -402,6 +410,59 @@ function detail() {
       queueSave(0); renderModelList(p);
     } };
   renderModelList(p);
+}
+
+function bindProviderKeyVisibility(provider) {
+  const input = $("#pvKey"), shown = $("#pvKeyShown"), button = $("#pvEye");
+  let visible = false, revision = 0;
+  function setVisible(value) {
+    visible = value;
+    const label = value ? "隐藏 API 密钥" : "显示 API 密钥";
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.setAttribute("aria-pressed", String(value));
+  }
+  hideProviderKey = () => {
+    revision++;
+    shown.value = "";
+    shown.classList.add("hidden");
+    input.classList.remove("hidden");
+    input.type = "password";
+    setVisible(false);
+  };
+  button.onclick = async () => {
+    if (visible) return hideProviderKey();
+    if (input.value || !provider.api_key_set) {
+      input.type = "text";
+      setVisible(true);
+      return;
+    }
+    const started = ++revision;
+    const current = () => button.isConnected && settingsOpen() && !document.hidden && started === revision;
+    const url = `/api/providers/${encodeURIComponent(provider.id)}/reveal-key`;
+    const options = { method: "POST", cache: "no-store" };
+    button.disabled = true;
+    try {
+      let result;
+      try {
+        result = await C.api(url, options);
+      } catch (error) {
+        if (error.status !== 403 || !current()) throw error;
+        const token = await askForOwnerToken(true);
+        if (!token || !current()) return;
+        result = await C.api(url, { ...options, headers: { "X-StarWish-Owner": token } });
+      }
+      if (!current()) return;
+      shown.value = result.api_key;
+      input.classList.add("hidden");
+      shown.classList.remove("hidden");
+      setVisible(true);
+    } catch (error) {
+      if (current()) C.toast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  };
 }
 
 function renderModelList(p) {
@@ -538,12 +599,40 @@ function pageDefaults(m) {
   };
   m.innerHTML = `<div class="sv-card"><div class="sv-card-h">默认模型</div><div class="sv-help" style="margin-top:-4px">从已选用的模型里设置默认项。下拉里没有想要的？先到「模型服务」点＋选用。</div>
     ${ROLES.map(([r, t, desc, kinds]) => `<div class="def-row"><div><b>${t}</b><div class="muted">${desc}</div></div>
-      <div class="f-row"><select data-role="${r}">${opts(r, kinds, cfg.defaults[r] || "")}</select><button data-chk="${r}">检测</button></div>
+      <div class="def-controls"><div class="f-row"><select data-role="${r}">${opts(r, kinds, cfg.defaults[r] || "")}</select><button data-chk="${r}">检测</button></div>
+      ${r === "embed" ? "" : `<label class="def-effort">思考等级<select data-effort-role="${r}" aria-label="${t}思考等级">${EFFORT_OPTS.map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}</select></label>`}</div>
       <div class="mres" id="dr-${r}"></div></div>`).join("")}
     ${cfg.providers.length ? "" : '<div class="sw-empty">还没有服务商：先到「模型服务」添加一家并填 Key。</div>'}</div>
-    ${effortCard()}${contextCard()}`;
+    ${contextCard()}`;
   bindAuto(m);
-  m.querySelectorAll("select[data-role]").forEach((s) => (s.onchange = () => { cfg.defaults[s.dataset.role] = s.value; C.safe(saveProviders).then(() => C.refresh?.()); }));
+  const syncEffort = (role) => {
+    const select = m.querySelector(`[data-effort-role="${role}"]`);
+    if (!select) return;
+    const model = m.querySelector(`[data-role="${role}"]`);
+    const levels = cfg.model_efforts?.[role] || {};
+    const legacy = role === "chat" && model.value === cfg.defaults.chat && !Object.keys(levels).length;
+    select.value = levels[model.value] || (legacy ? cfg.llm?.agent_effort : "") || "default";
+    select.disabled = !model.value || model.selectedOptions[0]?.textContent.startsWith("（已失效）");
+  };
+  m.querySelectorAll("select[data-role]").forEach((s) => {
+    const role = s.dataset.role;
+    syncEffort(role);
+    s.onchange = () => {
+      cfg.defaults[role] = s.value;
+      syncEffort(role);
+      C.safe(() => saveProviders()).then(() => { syncEffort(role); C.refresh?.(); });
+    };
+  });
+  m.querySelectorAll("[data-effort-role]").forEach((select) => {
+    const role = select.dataset.effortRole;
+    select.onchange = () => {
+      const model = m.querySelector(`[data-role="${role}"]`);
+      const ref = model.value, effort = select.value;
+      if (!ref) return;
+      select.disabled = true;
+      C.safe(() => saveProviders({ model_efforts: { [role]: { [ref]: effort } } })).then(() => syncEffort(role));
+    };
+  });
   m.querySelectorAll("[data-chk]").forEach((b) => (b.onclick = async () => {
     const r = b.dataset.chk, out = $("#dr-" + r); out.className = "mres"; out.textContent = "检测中…"; b.disabled = true;
     try { if (saveTimer) await saveProviders(); const x = await C.api("/api/providers/check", { method: "POST", body: { role: r } });
@@ -555,13 +644,6 @@ function pageDefaults(m) {
 
 const EFFORT_OPTS = [["default", "默认（模型自己决定）"], ["none", "关闭（none）"], ["minimal", "最少（minimal）"], ["low", "低（low）"],
   ["medium", "中（medium）"], ["high", "高（high）"], ["xhigh", "超高（xhigh）"], ["max", "最高（max）"]];
-function effortCard() {
-  return card("思考等级",
-    row("星愿助手", sel("llm.agent_effort", EFFORT_OPTS, "w-m"),
-      "和 GPT / Claude Opus 的档位一致。GPT 系列按 reasoning_effort 传；Claude 按 effort 传（Claude 没有「关闭 / 最少」，按「低」）。" +
-      "档位越高越聪明、越慢、越费 token。模型不支持时自动按默认重试，并在对话里提示一句。对话抽屉标题栏也能切换，或发「/思考 高」。"));
-}
-
 function contextCard() {
   return card("上下文窗口与自动压缩",
     row("主模型上下文窗口（tokens）", inp("llm.context_tokens", "number", "400000", "w-s"), "对话抽屉能看到的上下文上限，默认 400,000。对话监控刻意不带上下文，只看一轮。") +
@@ -839,26 +921,11 @@ async function pageWatch(m) {
 function pageEye(m) {
   m.innerHTML = card("视频交互模型（宇宙之眼）", row("打开观看页", `<a class="sv-link" href="/eye">宇宙之眼 ↗</a>`) +
       row("引擎", sel("eye.engine", [["frame", "通用帧模式（任意识图模型）"], ["qwen_omni", "兼容视频接口"]], "w-l")) +
-      row("通用帧模式的识图模型", `<b>${E(cfg.eye.frame_model || "未选择（沿用对话模型）")}</b> <a href="#" class="sv-link" id="goDef">去默认模型选择</a>`) +
-      row("多帧怎么发", sel("eye.frame_compose", [["grid", "拼成一张分镜图（省钱）"], ["multi", "每帧一张图"]], "w-l")) +
+      row("识图模型与帧发送", '<a class="sv-link" href="/eye#settings">去宇宙之眼选择和检测 ↗</a>',
+        "两个模式均可复用「模型服务」的识图候选。默认识图模型可在「默认模型」设置。") +
       row("主动吐槽节奏", sel("eye.pace", [["off", "关"], ["calm", "安静"], ["normal", "正常"], ["chatty", "话多"]], "w-m")) +
-      row("结束时沉淀成一颗星", tog("eye.star_on_end"))) +
-    card("兼容视频接口", row("协议", sel("eye.qwen_protocol", [["openai", "OpenAI 兼容"], ["anthropic", "Anthropic 兼容"]], "w-m")) +
-      row("API 地址", inp("eye.qwen_base_url_openai", "url", "https://…/v1", "w-l") +
-        inp("eye.qwen_base_url_anthropic", "url", "https://…/v1", "w-l"),
-        "预填千问地址，可替换为其他兼容服务商。更换服务商时请同时核对模型 ID 和 API Key。") +
-      row("模型", inp("eye.qwen_model", "text", "", "w-m")) + row("API Key", inp("eye.qwen_api_key", "secret", "", "w-m")) +
-      row("帧序列传法", sel("eye.qwen_video_mode", [["video", "按视频传（失败自动退回多图）"], ["images", "每帧一张图"]], "w-l")));
+      row("结束时沉淀成一颗星", tog("eye.star_on_end")));
   bindAuto(m);
-  const protocol = m.querySelector('[data-k="eye.qwen_protocol"]');
-  const addresses = ["openai", "anthropic"].map((key) => [key, m.querySelector(`[data-k="eye.qwen_base_url_${key}"]`)]);
-  const showAddress = () => addresses.forEach(([key, input]) => {
-    input.hidden = input.disabled = key !== protocol.value;
-    input.setAttribute("aria-label", key === "anthropic" ? "Anthropic 兼容 API 地址" : "OpenAI 兼容 API 地址");
-  });
-  protocol.addEventListener("change", showAddress);
-  showAddress();
-  $("#goDef").onclick = (e) => { e.preventDefault(); page = "defaults"; renderNav(); render(); };
 }
 function pageVoice(m) {
   m.innerHTML = card("宇宙之声（声纹插件）", `<div class="sv-help" style="margin:0 0 6px">看片时分辨片中每个人并认出名字。插件在观看页里一键下载 / 卸载。</div>` +

@@ -13,6 +13,18 @@ from tools import build_windows as build, windows_artifact, windows_build_output
 
 
 class WindowsBuildLockTest(unittest.TestCase):
+    def test_launcher_resource_versions_match_app(self):
+        from app import __version__
+
+        version = ",".join(__version__.split(".")) + ",0"
+        for name in ("launcher.rc", "onefile.rc"):
+            with self.subTest(name=name):
+                resource = (build.ROOT / "tools" / "launcher" / name).read_text("utf-8")
+                self.assertIn(f"FILEVERSION {version}", resource)
+                self.assertIn(f"PRODUCTVERSION {version}", resource)
+                self.assertIn(f'VALUE "FileVersion", "{__version__}"', resource)
+                self.assertIn(f'VALUE "ProductVersion", "{__version__}"', resource)
+
     def test_launcher_failure_preserves_old_executable_and_cleans_stage(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
@@ -46,8 +58,26 @@ class WindowsBuildLockTest(unittest.TestCase):
 
             pack.assert_called_once_with(out, dest, "fixture", bundle)
             link = shell.call_args.args
-            self.assertIn(build.ROOT / "tools" / "launcher" / "miniz" / "miniz.c", link)
+            self.assertTrue(any(isinstance(arg, Path) and arg.parts[-2:] == ("miniz", "miniz.c")
+                                and str(arg).isascii() for arg in link))
             self.assertEqual(link[-2:], ("-lcomctl32", "-lshell32"))
+
+    def test_launcher_builds_through_ascii_paths_for_unicode_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "\u661f\u613f\u8bb0\u5fc6"
+            out.mkdir()
+
+            def build_fixture(_tool, *args, **kwargs):
+                self.assertTrue(str(kwargs["cwd"]).isascii())
+                self.assertTrue((kwargs["cwd"] / "../../assets/starwish.ico").is_file())
+                for arg in args:
+                    if isinstance(arg, Path):
+                        self.assertTrue(str(arg).isascii())
+                args[args.index("-o") + 1].write_bytes(b"MZ-fixture")
+
+            with patch.object(build, "sh", side_effect=build_fixture):
+                build.launcher(out, cc="fake-cc", windres="fake-windres")
+            self.assertEqual((out / f"{build.APP_NAME}.exe").read_bytes(), b"MZ-fixture")
 
     def test_build_rejects_output_or_cache_inside_soul(self):
         with tempfile.TemporaryDirectory() as directory:

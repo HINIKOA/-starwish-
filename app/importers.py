@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import archive, core, stars
 from .db import log_event
+from .snapshot_guard import soul_guard
 
 CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8}
 CH_RE = re.compile(r"^#{2,4}\s+([一二三四五六七八])\s*[、.．｜|·:：\-—]\s*(.*)$")
@@ -90,6 +91,7 @@ def _is_owner(ch) -> bool:
     return "对方" in ch["name"] or "主人" in ch["name"] or (ch["num"] == 3 and "对方" not in ch["name"] and "谁" in ch["name"])
 
 
+@soul_guard()
 def import_xingxi(folder: str | Path) -> dict:
     folder = Path(folder)
     if not folder.is_dir():
@@ -216,6 +218,7 @@ def import_text(text: str, filename: str = "note.md", tags=None) -> dict:
     return res
 
 
+@soul_guard()
 def import_chatgpt(data: bytes | str) -> dict:
     """ChatGPT 导出的 conversations.json：每段对话原文进 archive（待 LLM 整理），并生成一颗标题星。"""
     convs = json.loads(data)

@@ -186,6 +186,28 @@ class CodexCaptureTest(unittest.TestCase):
             self.assertEqual((turn.session_id, turn.native_turn_id, turn.assistant_text, turn.cwd),
                              (TARGET, tid, "Correct thread", directory))
 
+    def test_foreign_thread_context_cannot_set_native_workspace(self):
+        tid = "33333333-3333-4333-8333-333333333333"
+        path = Path(f"rollout-2026-01-01T10-00-00-{TARGET}.jsonl")
+
+        def context(thread, cwd):
+            payload = {"turn_id": tid, "thread_id": thread, "cwd": cwd}
+            return json.dumps({"type": "turn_context", "payload": payload}).encode() + b"\n"
+
+        with TemporaryDirectory() as directory:
+            for local in (b"", context(TARGET, directory)):
+                with self.subTest(has_local_context=bool(local)):
+                    data = (event("task_started", thread_id=TARGET, turn_id=tid) + local
+                            + event("user_message", thread_id=TARGET, turn_id=tid, message="Prompt")
+                            + context(SOURCE, directory + "-other")
+                            + event("task_complete", thread_id=TARGET, turn_id=tid, last_agent_message="Answer"))
+                    reader = CodexReviewReader(path, 0)
+                    turns, safe = reader.feed(data)
+                    turn, = turns
+                    self.assertEqual(safe, len(data))
+                    self.assertEqual(turn.cwd, directory if local else "")
+                    self.assertEqual(turn.native_turn_id, tid if local else "")
+
     def test_ordinary_native_turn_survives_poll_before_user_message(self):
         turn_id = "33333333-3333-4333-8333-333333333333"
         path = Path(f"rollout-2026-01-01T10-00-00-{TARGET}.jsonl")
@@ -306,13 +328,30 @@ class CodexCaptureTest(unittest.TestCase):
             turns, _ = CodexReviewReader(path, 0).feed(completed)
             self.assertEqual(turns[0].native_turn_id, tid)
             path.write_bytes(completed + json.dumps(conflict).encode() + b"\n")
-            review = {"o": 0}
+            review = {"o": len(completed) + 1000}
             watcher.state.files = {str(path): {"c": "codex", "review": review}}
             with patch("app.watch.watcher.config.load_config", return_value=cfg):
                 watcher._process_codex_review(str(path))
             ingest.assert_not_called()
-            self.assertEqual(review["o"], 0)
+            self.assertEqual(review["o"], len(completed) + 1000)
+            self.assertNotIn("file_id", review)
             self.assertEqual(review["s"], path.stat().st_size)
+
+    def test_review_ingest_failure_and_audit_failure_commit_only_retry_marker(self):
+        queue = CodexReviewQueue()
+        review = {"o": 5, "file_id": [1, 1], "s": 9}
+        save = Mock()
+        with (patch.object(queue, "_ingest", side_effect=OSError("fixture insert failure")),
+              patch("app.watch.codex_review_queue.log_event", side_effect=OSError("fixture log failure")),
+              TemporaryDirectory() as directory,
+              self.assertLogs("starwish.watch", level="WARNING")):
+            path = Path(directory) / "empty.jsonl"
+            path.write_bytes(b"")
+            queue.process(str(path), review, {}, enqueue=Mock(), save=save, only_session=None)
+        self.assertGreater(review.pop("retry"), 0)
+        self.assertEqual(review, {"o": 5, "file_id": [1, 1], "s": 9})
+        self.assertFalse(queue.readers)
+        save.assert_called_once()
 
     def test_delegated_memory_does_not_update_profile_or_learn_skills(self):
         t = Turn("codex", TARGET, user_text="Sample", delegated=True)

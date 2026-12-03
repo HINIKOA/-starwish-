@@ -16,6 +16,7 @@ import time
 
 from .. import config
 from ..db import estimate_tokens, log_event
+from ..snapshot_guard import soul_guard
 from . import skills
 from .skill_storage import atomic_write
 
@@ -92,6 +93,7 @@ def _save_buf(b: list[dict]) -> None:
 
 # ---------------- 计数器 ----------------
 
+@soul_guard()
 def status() -> dict:
     from . import codex_review
 
@@ -104,12 +106,14 @@ def status() -> dict:
             "codex_review": codex_review.status(), **skills.stats()}
 
 
+@soul_guard()
 def note_skill_manage() -> None:
     """前台调用了 skill_manage（AI 自觉保存/修补）→ 计数器归零（对应 Hermes 的 _iters_since_skill = 0）。"""
     with _buf_lock:
         config.update_state(evolve_iters=0)
 
 
+@soul_guard()
 def mark_needs_fix(name: str, comment: str = "") -> None:
     st = config.load_state()
     nf = dict(st.get("evolve_needs_fix") or {})
@@ -117,6 +121,7 @@ def mark_needs_fix(name: str, comment: str = "") -> None:
     config.update_state(evolve_needs_fix=nf)
 
 
+@soul_guard()
 def on_turn(user: str, reply: str, used_skills: list[str] | None = None, session: str = "", source: str = "proxy") -> bool:
     """代理每转发完一轮调用一次。返回是否触发了后台巡检。"""
     c = _cfg()
@@ -190,7 +195,7 @@ def review(reason: str = "", focus: str = "", buffer: list[dict] | None = None, 
     if not (_lock.acquire(timeout=120) if wait else _lock.acquire(blocking=False)):
         return {"ok": False, "skipped": True, "reason": "已有巡检在运行"}
     try:
-        with _buf_lock:
+        with soul_guard(), _buf_lock:
             b = list(buffer) if buffer is not None else [x for x in _load_buf() if x.get("source") != "watch:codex"]
         st = config.load_state()
         needs_fix = dict(st.get("evolve_needs_fix") or {})
@@ -254,7 +259,7 @@ def review(reason: str = "", focus: str = "", buffer: list[dict] | None = None, 
                     props += 1
                 except Exception:
                     pass
-        with _buf_lock:  # 已巡检过的对话移出缓冲（巡检期间新来的保留）
+        with soul_guard(), _buf_lock:  # 已巡检过的对话移出缓冲（巡检期间新来的保留）
             cur = _load_buf()
             seen = {x["t"] for x in b}
             _save_buf([x for x in cur if x["t"] not in seen])

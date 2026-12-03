@@ -10,7 +10,6 @@ from contextlib import contextmanager
 
 from .db import get_conn
 
-_ready_for: str | None = None
 _lock = threading.Lock()
 KEEP = 300
 
@@ -31,17 +30,13 @@ KINDS = {"watch": "对话归纳", "agent": "对话指令", "maintenance": "记�
 
 
 def _ensure(c) -> None:
-    global _ready_for
-    from . import config
-    key = str(config.DB_PATH)
-    if _ready_for != key:
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
         c.executescript(DDL)
-        _ready_for = key
 
 
 def start(kind: str, title: str, detail: str = "") -> int:
     now = time.time()
-    with _lock, get_conn() as c:
+    with get_conn() as c, _lock:
         _ensure(c)
         cur = c.execute("INSERT INTO jobs(kind,title,status,detail,created_at,updated_at) VALUES (?,?,?,?,?,?)",
                         (kind, title[:200], "running", detail[:2000], now, now))
@@ -53,7 +48,7 @@ def start(kind: str, title: str, detail: str = "") -> int:
 def finish(jid: int, status: str = "done", detail: str | None = None, title: str | None = None) -> None:
     if status not in ("running", "done", "failed"):
         status = "done"
-    with _lock, get_conn() as c:
+    with get_conn() as c, _lock:
         _ensure(c)
         sets, args = ["status=?", "updated_at=?"], [status, time.time()]
         if detail is not None:

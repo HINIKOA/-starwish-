@@ -105,6 +105,11 @@ async def exercise(client, setup, fallback, modern_version=None):
                                 "arguments": {"target": "fixture.py:1-2"}}, 4)
             assert not result.get("isError"), result
             assert any("return 417" in entry.get("text", "") for entry in result["content"]), result
+        else:
+            result = await send(proc, "tools/call", {**meta, "name": "graphflow_index", "arguments": {}}, 5)
+            assert not result.get("isError"), result
+            error = json.loads(result["content"][0]["text"])
+            assert error["ok"] is False and error["code_status"] == "workspace_not_configured", error
         other = await connect()
         try:
             await wait(lambda s: s["state"] == "partial" and s["connected"] == 1 and s["pending"] == 1)

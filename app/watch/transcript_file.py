@@ -1,6 +1,7 @@
 """File snapshots and resumable transcript consumption."""
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,6 +10,8 @@ from .cursor_checkpoint import CursorCheckpoint
 from .dsh_transcript import read_dsh_bytes
 from .source_discovery import regular_stat
 from .turns import Turn
+
+_READ_RETRY_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -59,24 +62,35 @@ def new_cursor(client: str, baseline: FileSnapshot | None = None) -> dict:
     return cursor
 
 
-def consume(path: Path, snapshot: FileSnapshot, cursor: dict, *, force: bool, hint: str,
-            only_session: str | None, process_turns, save) -> int:
-    offset = int(cursor.get("o") or 0)
-    chunk = snapshot.read(cursor["c"], path, offset)
-    if chunk is None:
-        snapshot.record(cursor)
-        return 0
+def _read_turns(path: Path, chunk: tuple[bytes, int], offset: int, cursor: dict):
     data, base = chunk
     rewound = base != offset
     meta = {} if rewound else dict(cursor.get("meta") or {})
     turns, safe = adapters.parse(cursor["c"], data, base, meta, path)
-    if not matches_session(only_session, meta, turns):
-        return 0
-    checkpoint = CursorCheckpoint(cursor, save)
-    if rewound:
-        cursor.update(o=base, f=0)
+    return turns, safe, meta, rewound
+
+
+def _prepare_cursor(cursor: dict, meta: dict, *, rewind_to: int | None) -> None:
+    if rewind_to is not None:
+        cursor.update(o=rewind_to, f=0)
         cursor.pop("retry", None)
     cursor["meta"] = meta
+    cursor.pop("read_retry", None)
+
+
+def consume(path: Path, snapshot: FileSnapshot, cursor: dict, *, force: bool, hint: str,
+            only_session: str | None, process_turns, save) -> int:
+    offset = int(cursor.get("o") or 0)
+    chunk = snapshot.read(cursor["c"], path, offset)
+    checkpoint = CursorCheckpoint(cursor, save)
+    if chunk is None:
+        cursor["read_retry"] = time.time() + _READ_RETRY_SECONDS
+        checkpoint.save()
+        return 0
+    turns, safe, meta, rewound = _read_turns(path, chunk, offset, cursor)
+    if not matches_session(only_session, meta, turns):
+        return 0
+    _prepare_cursor(cursor, meta, rewind_to=chunk[1] if rewound else None)
     if force and turns:
         _add_hint(turns[-1], hint)
 

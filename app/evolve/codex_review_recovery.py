@@ -1,6 +1,7 @@
 """Read and acknowledge ambiguous Codex review jobs without replaying them."""
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
 from collections import Counter
@@ -10,6 +11,7 @@ from ..db import log_event
 from . import codex_review_store as store, skills
 
 _AMBIGUOUS = "(phase='uncertain' OR (phase='publishing' AND until<=?))"
+log = logging.getLogger("starwish.evolve")
 
 
 def status() -> dict:
@@ -18,17 +20,26 @@ def status() -> dict:
         return result
     try:
         with store.read_snapshot(timeout=0.15) as db:
-            for completed, count in db.execute("SELECT reviewed,COUNT(*) FROM codex_review_turns GROUP BY reviewed"):
-                result["reviewed_turns" if completed else "pending_turns"] = count
-            now = time.time()
-            running, retry, uncertain = db.execute(f"""SELECT
-                COUNT(CASE WHEN phase IN ('model','publishing') AND until>? THEN 1 END),
-                COUNT(CASE WHEN phase='retry' THEN 1 END),
-                COUNT(CASE WHEN {_AMBIGUOUS} THEN 1 END) FROM codex_review_jobs""", (now, now)).fetchone()
-            result.update(running=running, retry=retry, uncertain=uncertain)
+            _load_counts(db, result)
     except sqlite3.OperationalError:
-        pass  # May be an older store without review tables.
+        result["unavailable"] = True
     return result
+
+
+def _load_counts(db, result: dict) -> None:
+    tables = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('codex_review_turns','codex_review_jobs')"
+    )}
+    if "codex_review_turns" in tables:
+        for completed, count in db.execute("SELECT reviewed,COUNT(*) FROM codex_review_turns GROUP BY reviewed"):
+            result["reviewed_turns" if completed else "pending_turns"] = count
+    if "codex_review_jobs" in tables:
+        now = time.time()
+        running, retry, uncertain = db.execute(f"""SELECT
+            COUNT(CASE WHEN phase IN ('model','publishing') AND until>? THEN 1 END),
+            COUNT(CASE WHEN phase='retry' THEN 1 END),
+            COUNT(CASE WHEN {_AMBIGUOUS} THEN 1 END) FROM codex_review_jobs""", (now, now)).fetchone()
+        result.update(running=running, retry=retry, uncertain=uncertain)
 
 
 def _recoverable(db, now: float, token: str | None = None):
@@ -65,5 +76,8 @@ def acknowledge(token: str, through: int) -> int:
         count = store.retire_turns(db, (workspace, session), current)
         db.execute("DELETE FROM codex_review_jobs WHERE workspace=? AND session_id=? AND token=?",
                    (workspace, session, token))
-    log_event("codex_review_acknowledged", review_batch=token, closed_turns=count)
+    try:
+        log_event("codex_review_acknowledged", review_batch=token, closed_turns=count)
+    except OSError:
+        log.warning("Could not write audit event for an already acknowledged Codex review")
     return count

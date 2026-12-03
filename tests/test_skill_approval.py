@@ -13,6 +13,7 @@ from app import config
 from app.evolve import skills
 from app.evolve.skill_format import parse_frontmatter, validate_content
 from app.evolve.skill_snapshots import RestorePlan
+from app.evolve.skill_storage import atomic_write
 from app.evolve.skill_usage import UsageStore
 from app.server import app
 
@@ -27,6 +28,17 @@ def sample(name):
 
 
 class SkillFormatTest(unittest.TestCase):
+    def test_atomic_write_preserves_original_failure_if_temporary_cleanup_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "queue.json"
+            target.write_bytes(b"original")
+            hook = Mock(side_effect=RuntimeError("fixture before replace"))
+            with (patch.object(Path, "unlink", side_effect=PermissionError("fixture cleanup")),
+                  self.assertLogs("starwish.evolve", level="WARNING"),
+                  self.assertRaisesRegex(RuntimeError, "fixture before replace")):
+                atomic_write(target, b"replacement", before_replace=hook)
+            self.assertEqual(target.read_bytes(), b"original")
+
     def test_no_yaml_dependency_allows_simple_frontmatter(self):
         with patch.dict(sys.modules, {"yaml": None}):
             self.assertEqual(validate_content(sample("fixture"))["name"], "fixture")
@@ -175,6 +187,42 @@ class SkillApprovalTest(unittest.TestCase):
         self.assertEqual(self.client.post(f"{PENDING}/{pid}/reject", headers=OWNER).status_code, 200)
         self.assertEqual(skills.list_pending(), [])
         self.assertIsNone(skills.find("pending-sample"))
+
+    def test_damaged_history_lines_do_not_hide_valid_revisions(self):
+        name = "history-fixture"
+        first = skills.manage("create", name, content=sample(name))
+        with self.events.open("ab") as stream:
+            stream.write(b'{"type":"skill_change","name":"history-fixture","before":[],"after":null}\n')
+            stream.write(b'{"type":"skill_change","name":"\xff"}\n')
+        second = skills.manage("edit", name, content=sample(name) + "New step.\n")
+        self.assertEqual([event["rev"] for event in skills.history(name)], [second["rev"], first["rev"]])
+        self.assertEqual(skills.find_revision(name, first["rev"])["action"], "create")
+
+    def test_skill_files_require_supported_relative_paths(self):
+        name = "relative-fixture"
+        self.assertTrue(skills.manage("create", name, content=sample(name))["success"])
+        for path in ("/references/notes.md", "references/../SKILL.md", "C:/references/notes.md",
+                     "references/notes.md:extra", "references/NUL.txt"):
+            with self.subTest(path=path):
+                result = skills.manage("write_file", name, file_path=path, file_content="Fixture notes")
+                self.assertFalse(result["success"])
+        self.assertTrue(skills.manage("write_file", name, file_path="references/notes.md",
+                                      file_content="Fixture notes")["success"])
+        self.assertEqual(skills.read_file(name, "references/notes.md"), "Fixture notes")
+        self.assertEqual([e["action"] for e in self.events_of("skill_change")], ["create", "write_file"])
+
+    def test_invalid_rollback_mode_does_not_write_files_or_history(self):
+        name = "rollback-mode"
+        created = skills.manage("create", name, content=sample(name))
+        current = sample(name) + "Keep the current revision.\n"
+        self.assertTrue(skills.manage("edit", name, content=current)["success"])
+        body = {"rev": created["rev"], "mode": "udno", "confirm": True}
+        response = self.client.post(f"/api/skills/{name}/rollback", headers=OWNER, json=body)
+        self.assertEqual(response.status_code, 422)
+        with self.assertRaises(skills.SkillError):
+            skills.rollback(name, created["rev"], mode="udno")
+        self.assertEqual(skills.view(name, bump_view=False)["content"], current)
+        self.assertEqual([event["action"] for event in self.events_of("skill_change")], ["create", "edit"])
 
     def test_invalid_rollback_does_not_change_skill_or_auxiliary_file(self):
         name = "preflight-rollback"
@@ -398,6 +446,19 @@ class SkillApprovalTest(unittest.TestCase):
         self.assertEqual(len(self.events_of("skill_pending_approve")), 1)
         self.assertEqual(len(self.events_of("skill_change")), 1)
         self.assertTrue(skills.find("pending-sample"))
+
+    def test_pending_list_takes_the_writer_file_lock_before_opening_queue(self):
+        pid = self.stage()
+        path = skills._pending_path()
+        order = Mock()
+        with patch("app.evolve.skill_pending.file_lock") as lock:
+            with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read:
+                order.attach_mock(lock, "lock")
+                order.attach_mock(read, "read")
+                self.assertEqual([item["id"] for item in skills.list_pending()], [pid])
+        self.assertEqual([entry[0] for entry in order.mock_calls if entry[0] in ("lock", "read")],
+                         ["lock", "read"])
+        lock.assert_called_once_with(path.with_suffix(".lock"))
 
     def test_successful_apply_with_queue_write_failure_reports_partial_result(self):
         pid = self.stage()

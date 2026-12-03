@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterable
 
+import httpx
+
 from .. import maintenance
 from . import codex_review_candidates as candidates
 
@@ -15,6 +17,10 @@ Use the conversation's language. Use only the provided existing skills for patch
 Return JSON {"skills":[{"action":"create|patch","name":"lowercase-slug","content":"full SKILL.md",
 "old_string":"exact text to patch","new_string":"replacement"}]}. For create, include YAML name and
 description and a useful body. For patch, omit content. If there is no reusable evidence, return an empty list."""
+
+
+class ModelFailure(Exception):
+    """A retryable provider or review output failure; its message is a safe category."""
 
 
 def _recent_turns(samples: Iterable[tuple[str, str | None]]) -> list[dict[str, str]]:
@@ -31,6 +37,19 @@ def _recent_turns(samples: Iterable[tuple[str, str | None]]) -> list[dict[str, s
     return turns
 
 
+def _request(payload: str, cfg: dict):
+    try:
+        raw = maintenance.chat([{"role": "system", "content": _PROMPT}, {"role": "user", "content": payload}], cfg)
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+        raise ModelFailure(type(exc).__name__) from exc
+    if not isinstance(raw, str):
+        raise ModelFailure("InvalidReviewResponse")
+    try:
+        return maintenance.parse_json(raw)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ModelFailure(type(exc).__name__) from exc
+
+
 def review(workspace: str, samples: Iterable[tuple[str, str | None]], limit: int, cfg: dict,
            *, permit: Callable[[], bool]) -> tuple[list, int] | None:
     marker = candidates.scope_mark(workspace)
@@ -39,5 +58,8 @@ def review(workspace: str, samples: Iterable[tuple[str, str | None]], limit: int
     payload = json.dumps({"turns": turns, "existing_skills": catalog}, ensure_ascii=False)
     if not permit():
         return None
-    raw = maintenance.chat([{"role": "system", "content": _PROMPT}, {"role": "user", "content": payload}], cfg)
-    return candidates.operations(maintenance.parse_json(raw), catalog, marker, limit), len(turns)
+    data = _request(payload, cfg)
+    try:
+        return candidates.operations(data, catalog, marker, limit), len(turns)
+    except candidates.InvalidReviewOutput as exc:
+        raise ModelFailure(type(exc).__name__) from exc

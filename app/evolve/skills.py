@@ -18,6 +18,7 @@ from pathlib import Path
 
 from .. import config
 from ..db import log_event
+from ..snapshot_guard import soul_guard
 from . import guard
 from .skill_catalog import SkillCatalog
 from .skill_change_policy import ARCHIVE_ACTIONS, admit
@@ -70,15 +71,16 @@ _usage = _usage_store.read
 set_usage = _usage_store.set
 bump = _usage_store.bump
 _catalog = SkillCatalog(skills_dir, archive_dir, _usage)
-find = _catalog.find
-list_skills = _catalog.list
-relevant = _catalog.relevant
-scoped_contents = _catalog.scoped_contents
-active_content = _catalog.active_content
+find = soul_guard()(_catalog.find)
+list_skills = soul_guard()(_catalog.list)
+relevant = soul_guard()(_catalog.relevant)
+scoped_contents = soul_guard()(_catalog.scoped_contents)
+active_content = soul_guard()(_catalog.active_content)
 
 
 # ---------------- 读 ----------------
 
+@soul_guard()
 def view(name: str, bump_view: bool = True) -> dict:
     info = _catalog.view(name)
     if bump_view and not info["archived"]:
@@ -86,6 +88,7 @@ def view(name: str, bump_view: bool = True) -> dict:
     return info
 
 
+@soul_guard()
 def read_file(name: str, file_path: str) -> str:
     d = find(name, include_archived=True)
     if not d:
@@ -119,6 +122,7 @@ def _audit_stage(record: dict, **details) -> None:
               source=record["source"], **details)
 
 
+@soul_guard()
 def stage_codex_review(operations: list[dict], *, workspace: str, session_id: str, batch: str, authorize,
                        before_replace=None) -> int:
     new = _pending.stage_codex(operations, workspace=workspace, session_id=session_id, batch=batch,
@@ -177,6 +181,7 @@ def _admit_or_stage(op: dict, cfg: dict, ctx: ChangeContext) -> dict | None:
     return None
 
 
+@soul_guard()
 def manage(action: str, name: str, content: str | None = None, category: str | None = None,
            old_string: str | None = None, new_string: str | None = None, replace_all: bool = False,
            file_path: str | None = None, file_content: str | None = None, source: str = "owner",
@@ -330,31 +335,48 @@ def _record_rollback(name, rev, label, source, before, published, restored) -> d
     return {"success": True, "message": f"已{label} r{rev}，生成 r{revision}", "rev": revision}
 
 
+def _undo_creation(directory: Path | None, name: str, rev: int) -> dict:
+    if directory is None or _is_archived(directory):
+        return {"success": True, "message": "无需处理"}
+    return manage("archive", name, source="rollback", note=f"撤销 r{rev}（创建）")
+
+
+def _rollback_directory(directory: Path | None, name: str) -> Path:
+    if directory is not None:
+        return directory
+    validate_name(name)
+    return skills_dir() / name
+
+
+def _restore_revision(name: str, rev: int, mode: str, source: str, directory: Path, target) -> dict:
+    plan = RestorePlan.prepare(directory, target)
+    try:
+        activate = _archive_activation(directory)
+        published = plan.apply(atomic_write, finish=activate)
+    except SkillMoveConflict as exc:
+        return {"success": False, "message": str(exc)}
+    label = "撤销" if mode == "undo" else "回到"
+    return _record_rollback(name, rev, label, source, plan.before, published, activate is not None)
+
+
+@soul_guard()
 def rollback(name: str, rev: int, mode: str = "to", source: str = "panel") -> dict:
     """mode=to：回到第 rev 版之后的样子；mode=undo：撤销第 rev 版这次修改。"""
+    if mode not in ("to", "undo"):
+        raise SkillError("技能回滚模式只能是 to 或 undo")
     ev = find_revision(name, rev)
     if not ev:
         raise KeyError(f"找不到 {name} 的 r{rev}")
     target = ev["before"] if mode == "undo" else ev["after"]
     with LOCK:
-        d = find(name, include_archived=True)
+        existing = find(name, include_archived=True)
         if target == {} and mode == "undo" and ev.get("action") == "create":
-            if d and not _is_archived(d):
-                return manage("archive", name, source="rollback", note=f"撤销 r{rev}（创建）")
-            return {"success": True, "message": "无需处理"}
-        if d is None:
-            validate_name(name)
-            d = skills_dir() / name
-        plan = RestorePlan.prepare(d, target)
-        try:
-            activate = _archive_activation(d)
-            published = plan.apply(atomic_write, finish=activate)
-        except SkillMoveConflict as exc:
-            return {"success": False, "message": str(exc)}
-        label = "撤销" if mode == "undo" else "回到"
-        return _record_rollback(name, rev, label, source, plan.before, published, activate is not None)
+            return _undo_creation(existing, name, rev)
+        directory = _rollback_directory(existing, name)
+        return _restore_revision(name, rev, mode, source, directory, target)
 
 
+@soul_guard()
 def feedback(name: str, good: bool, comment: str = "", source: str = "owner") -> dict:
     d = find(name)
     if not d:
@@ -367,6 +389,7 @@ def feedback(name: str, good: bool, comment: str = "", source: str = "owner") ->
     return {"success": True, "message": f"已记录{'好评' if good else '差评（下次巡检会优先修复）'}：{d.name}"}
 
 
+@soul_guard()
 def set_pinned(name: str, pinned: bool) -> dict:
     if not find(name):
         raise KeyError(f"技能 {name} 不存在")

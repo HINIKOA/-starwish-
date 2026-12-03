@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import threading
 import unittest
@@ -10,10 +11,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app.watch import adapters, notify, notify_inbox, notify_transport, opencode_watch, transcript_file
+from app.watch.dsh_transcript import read_dsh_bytes
 from app.watch.source_scope import SourceScope
 from app.watch.transcript_notice import TranscriptNotice
 from app.watch.transcript_scan import TranscriptScan
+from app.watch.transcript_text import nested_text
 from app.watch.turn_batch import TurnBatch
+from app.watch.turn_stream import iso
 from app.watch.turns import Turn
 from app.watch.watch_notification import WatchNotification
 from app.watch.watch_policy import WatchPolicy
@@ -23,6 +27,47 @@ from app.watch.work_queue import WatchWorkQueue
 
 
 class WatchSourceTest(unittest.TestCase):
+    def test_notify_failure_is_nonblocking_and_diagnostic_does_not_echo_payload(self):
+        with (patch.object(notify, "send", side_effect=OSError("fixture private data")),
+              self.assertLogs("starwish.watch.notify", level="WARNING") as logs):
+            self.assertEqual(notify.main(["--notify", "codex", '{"message":"fixture private data"}']), 0)
+        self.assertIn("OSError", logs.output[0])
+        self.assertNotIn("fixture private data", logs.output[0])
+
+    def test_compressed_dsh_read_distinguishes_unreadable_file_and_prefix(self):
+        class DecodeError(Exception):
+            pass
+
+        reader = Mock()
+        reader.__enter__ = Mock(return_value=reader)
+        reader.__exit__ = Mock(return_value=False)
+        decoder = Mock()
+        decoder.stream_reader.return_value = reader
+        module = SimpleNamespace(ZstdDecompressor=lambda: decoder, ZstdError=DecodeError)
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {"zstandard": module}):
+            path = Path(directory) / "session.jsonl.zstd"
+            path.write_bytes(b"fixture")
+            reader.read.side_effect = DecodeError
+            self.assertIsNone(read_dsh_bytes(path))
+            reader.read.side_effect = [b"{}\n", DecodeError]
+            self.assertEqual(read_dsh_bytes(path), b"{}\n")
+            reader.read.side_effect = [b""]
+            self.assertEqual(read_dsh_bytes(path), b"")
+
+    def test_timestamp_ignores_invalid_types_and_numeric_overflow(self):
+        for invalid in (True, {"time": 1}, ["fixture"], 10**400):
+            with self.subTest(invalid_type=type(invalid)):
+                self.assertEqual(iso(invalid), "")
+        self.assertEqual(iso("legacy"), "legacy")
+        self.assertTrue(iso("2026-01-01T00:00:00Z"))
+
+    def test_nested_transcript_excludes_typed_reasoning_and_keeps_visible_text(self):
+        value = {"items": [{"type": "reasoning", "text": "Do not retain"},
+                           {"type": "text", "text": "Visible"},
+                           {"content": {"type": "redacted_thinking", "message": "Do not retain"}},
+                           {"message": "Reply", "signature": {"content": "Do not retain"}}]}
+        self.assertEqual(nested_text(value), "Visible\nReply")
+
     def test_workbuddy_ignores_nontext_objects_and_keeps_visible_text_and_safe_offset(self):
         rows = [
             {"type": "message", "role": "user", "content": {"type": "reasoning", "text": "hidden"},
@@ -146,6 +191,65 @@ class WatchSourceTest(unittest.TestCase):
         self.assertEqual(audit.call_args.args[:2], (1, "failed"))
         self.assertEqual(cursor, {"o": 0, "f": 2})
 
+    def test_missing_dsh_decoder_retries_unchanged_cold_file_without_advancing(self):
+        key = "session-fixture.jsonl.zstd"
+        path = Path(key)
+        cursor = {"c": "dsh", "o": 11, "s": 40, "m": 3, "meta": {"cwd": "fixture"}}
+        snapshot = transcript_file.FileSnapshot(40, 3)
+        state = SimpleNamespace(files={key: cursor}, save=Mock())
+        enqueue = Mock()
+        scan = TranscriptScan(state, enqueue)
+        scope = SimpleNamespace(allows=lambda _: True)
+        consume = Mock()
+        with (patch.object(transcript_file.FileSnapshot, "read", return_value=None),
+              patch("app.watch.transcript_file.time.time", return_value=100)):
+            self.assertEqual(transcript_file.consume(path, snapshot, cursor, force=False, hint="",
+                                                      only_session=None, process_turns=consume, save=state.save), 0)
+        consume.assert_not_called()
+        self.assertEqual((cursor["o"], cursor["s"], cursor["m"], cursor["read_retry"]), (11, 40, 3, 160))
+        state.save.assert_called_once()
+        with patch.object(transcript_file.FileSnapshot, "try_stat", return_value=snapshot):
+            scan.poll("dsh", 159, 5, 1, scope)
+            enqueue.assert_not_called()
+            scan.poll("dsh", 160, 5, 1, scope)
+        enqueue.assert_called_once_with("file", key)
+
+        def finish(turns, cursor, **kwargs):
+            kwargs["on_finish"]()
+            return 0
+
+        with (patch.object(transcript_file.FileSnapshot, "read", return_value=(b"", 11)),
+              patch.object(adapters, "parse", return_value=([], 11))):
+            transcript_file.consume(path, snapshot, cursor, force=False, hint="", only_session=None,
+                                    process_turns=finish, save=state.save)
+        self.assertNotIn("read_retry", cursor)
+
+    def test_discovery_save_failure_keeps_first_scan_baseline_uncommitted(self):
+        path = Path("baseline.jsonl")
+        other = {"c": "codex"}
+        state = SimpleNamespace(files={"existing": other}, clients={"codex": {"init": 1}},
+                                save=Mock(side_effect=[PermissionError("fixture"), None]))
+        scan = TranscriptScan(state, Mock())
+        scope = SimpleNamespace(allows=lambda _: True)
+        with patch.object(adapters, "discover", return_value=[(path, 90, 30)]):
+            with self.assertRaises(PermissionError):
+                scan.scan("claude", {}, {}, 100, scope)
+            self.assertEqual(state.files, {"existing": other})
+            self.assertNotIn("claude", state.clients)
+            self.assertNotIn("claude", scan.last_rescan)
+            self.assertEqual(scan.scan("claude", {}, {}, 101, scope), (1, 1))
+        self.assertEqual(state.files[str(path)]["o"], 30)
+        self.assertEqual(state.clients["claude"]["init"], 101)
+        self.assertEqual(scan.last_rescan["claude"], 101)
+
+    def test_notice_registration_failure_does_not_leave_an_uncommitted_cursor(self):
+        state = SimpleNamespace(files={}, clients={}, save=Mock(side_effect=PermissionError("fixture")))
+        scan = TranscriptScan(state, Mock())
+        with self.assertRaises(PermissionError):
+            scan.track_notice("claude", "fixture", 100)
+        self.assertFalse(state.files)
+        self.assertFalse(state.clients)
+
     def test_file_finalize_failure_preserves_last_turn_checkpoint(self):
         cursor = {"c": "claude", "o": 0, "p": True, "s": 0, "m": 0}
         path = Path("fixture.jsonl")
@@ -166,6 +270,36 @@ class WatchSourceTest(unittest.TestCase):
         self.assertEqual((cursor["o"], cursor["s"], cursor["m"], cursor["p"]), (30, 0, 0, True))
         self.assertEqual(audit.call_args.args[:2], (1, "failed"))
         self.assertIn("中断", audit.call_args.args[2])
+
+    def test_non_codex_turn_is_not_filtered_by_codex_native_phase(self):
+        turn = Turn("claude", user_text="A complete ordinary source turn", end=30, turn_complete=True,
+                    native_phase="aborted")
+        cursor = {"o": 0}
+        batch = TurnBatch({}, {}, status={"turns": 0, "skipped": 0},
+                          client_stats=lambda _: {"turns": 0}, save=Mock())
+        with (patch("app.watch.turn_report.jobs.start", return_value=1),
+              patch("app.watch.turn_report.jobs.finish"),
+              patch("app.watch.turn_batch.codex_capture.enabled", return_value=True),
+              patch("app.watch.turn_batch.extract.process_turn", return_value={}) as capture):
+            self.assertEqual(batch.run([turn], cursor, force=False, end_safe=30, on_done=None), 1)
+        capture.assert_called_once()
+        self.assertEqual(cursor["o"], 30)
+
+    def test_error_audit_failure_keeps_capture_retry_checkpoint(self):
+        turn = Turn("claude", user_text="A complete turn for the retry fixture", end=30, turn_complete=True)
+        cursor = {"o": 0}
+        save = Mock()
+        batch = TurnBatch({}, {}, status={"turns": 0, "skipped": 0}, client_stats=lambda _: {"turns": 0}, save=save)
+        with (patch("app.watch.turn_report.jobs.start", return_value=1),
+              patch("app.watch.turn_report.jobs.finish") as audit,
+              patch("app.watch.turn_report.log_event", side_effect=OSError("fixture audit failure")),
+              patch("app.watch.turn_batch.extract.process_turn", side_effect=OSError("fixture retry")),
+              self.assertLogs("starwish.watch", level="WARNING")):
+            result = batch.run([turn], cursor, force=False, end_safe=30, on_done=None, on_finish=save)
+        self.assertEqual(result, 0)
+        self.assertEqual((cursor["o"], cursor["f"], cursor["p"]), (0, 1, True))
+        save.assert_called_once()
+        self.assertEqual(audit.call_args.args[:2], (1, "failed"))
 
     def test_partial_capture_reports_retry_instead_of_completed_job(self):
         turns = [Turn("claude", user_text="A completed source turn", end=30, turn_complete=True),
@@ -223,6 +357,8 @@ class WatchSourceTest(unittest.TestCase):
             response = connect.return_value.getresponse.return_value.__enter__.return_value
             response.status = 200
             response.read.return_value = b'{"health":"ok"}'
+            self.assertIsNone(notify_transport.post(7860, b"{}", 0.5))
+            response.read.return_value = b'{"ok":true,"queued":""}'
             self.assertIsNone(notify_transport.post(7860, b"{}", 0.5))
             response.read.return_value = b'{"ok":true,"queued":"payload"}'
             self.assertEqual(notify_transport.post(7860, b"{}", 0.5), "sent")
@@ -399,6 +535,31 @@ class WatchSourceTest(unittest.TestCase):
             self.assertEqual(received, ["first", "second"])
             self.assertFalse(path.exists())
 
+    def test_inbox_preserves_only_transient_dispatch_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inbox.jsonl"
+            batch = path.with_suffix(".replaying.jsonl")
+            path.write_bytes(b'{broken\n[]\n{"client":"claude","payload":17}\n')
+            for label in ("before", "retry", "after", "denied"):
+                notify_inbox.append(path, "claude", {"session_id": label})
+            seen = []
+
+            def deliver(client, payload, *, delay):
+                label = payload["session_id"]
+                seen.append(label)
+                if label == "retry":
+                    raise PermissionError("offset file unavailable")
+                return {"ok": label != "denied"}
+
+            self.assertEqual(notify_inbox.replay(path, deliver), 2)
+            self.assertEqual(seen, ["before", "retry", "after", "denied"])
+            self.assertEqual(json.loads(batch.read_bytes())["payload"], {"session_id": "retry"})
+            recovered = Mock(return_value={"ok": True})
+            self.assertEqual(notify_inbox.replay(path, recovered), 1)
+            recovered.assert_called_once_with("claude", {"session_id": "retry"}, delay=0)
+            self.assertFalse(batch.exists())
+            self.assertFalse(path.exists())
+
     def test_inbox_pending_batch_is_resumed_before_new_append(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "inbox.jsonl"
@@ -412,6 +573,38 @@ class WatchSourceTest(unittest.TestCase):
             deliver.reset_mock()
             self.assertEqual(notify_inbox.replay(path, deliver), 1)
             deliver.assert_called_once_with("codex", {"session_id": "new"}, delay=0)
+
+    def test_unavailable_source_does_not_block_other_sources_or_codex_maintenance(self):
+        cfg = {"watch": {"clients": {"claude": {"enabled": True}, "codex": {"enabled": True}}}}
+        with (patch("app.watch.watcher.State"),
+              patch("app.watch.watcher.config.load_config", return_value=cfg),
+              patch("app.watch.watcher.codex_capture.enabled", return_value=True),
+              patch("app.watch.watcher.codex_review.spawn") as review):
+            watcher = Watcher()
+            watcher.codex_only_session = None
+            with (patch.object(watcher, "replay_inbox"),
+                  patch.object(watcher._transcripts, "scan", side_effect=[PermissionError("fixture"), (0, 0)]),
+                  patch.object(watcher._transcripts, "poll") as poll):
+                watcher.poll_once(now=0)
+            self.assertEqual([call.args[0] for call in poll.call_args_list], ["codex"])
+            review.assert_called_once_with(only_session=None)
+            self.assertEqual(watcher.q.get_nowait()[:2], ("compact", "codex"))
+            self.assertEqual(watcher.public()["clients"]["claude"]["last_error"], "fixture")
+            self.assertEqual((watcher.next_review_check, watcher.next_compact_check), (30, 60))
+
+    def test_unavailable_inbox_does_not_block_source_polling(self):
+        cfg = {"watch": {"clients": {"claude": {"enabled": True}}}}
+        with (patch("app.watch.watcher.State"),
+              patch("app.watch.watcher.config.load_config", return_value=cfg),
+              patch("app.watch.watcher.codex_capture.enabled", return_value=False)):
+            watcher = Watcher()
+            watcher.codex_only_session = None
+            with (patch.object(watcher, "replay_inbox", side_effect=PermissionError("fixture")),
+                  patch.object(watcher._transcripts, "scan", return_value=(0, 0)),
+                  patch.object(watcher._transcripts, "poll") as poll):
+                watcher.poll_once()
+            poll.assert_called_once()
+            self.assertIn("fixture", watcher.public()["last_error"])
 
     def test_scoped_poll_leaves_offline_notices_for_normal_watcher(self):
         with tempfile.TemporaryDirectory() as directory, patch("app.watch.watcher.State"), \

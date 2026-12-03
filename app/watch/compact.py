@@ -19,7 +19,8 @@ _ROLLOUT = re.compile(r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl"
 _HEAD_LIMIT = 64 * 1024
 _TAIL_LIMIT = 512 * 1024
 _MAX_PENDING = 2048
-_STAGE_BUSY_SECONDS = 0.5
+_STAGE_ATTEMPT_SECONDS = 0.2
+_STAGE_DEADLINE_SECONDS = 1.2
 _FIELDS = "workspace, session_id, turn_id, rollout, start_byte, end_byte, fingerprint"
 _FINALIZED = """CREATE TABLE IF NOT EXISTS finalized (
     workspace TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
@@ -139,7 +140,25 @@ def stage(soul: Path, workspace: Path, codex_home: Path, event: dict, in_workspa
     if (destination.exists() or destination.is_symlink()) and not regular_file(destination):
         return False
     key = (os.path.normcase(str(workspace)), session, ref[0])
-    with closing(sqlite3.connect(destination, timeout=_STAGE_BUSY_SECONDS)) as db, db:
+    deadline = time.monotonic() + _STAGE_DEADLINE_SECONDS
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            return _stage_intent(destination, key, (path.relative_to(sessions).as_posix(), *ref[1:]),
+                                 min(_STAGE_ATTEMPT_SECONDS, remaining))
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", None)
+            if code is not None:
+                busy = (code & 0xff) in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED; Python 3.10 has no error code.
+            else:
+                busy = str(exc).startswith(("database is locked", "database table is locked"))
+            if not busy:
+                raise
+            time.sleep(max(0, min(0.03, deadline - time.monotonic())))
+    return False
+
+
+def _stage_intent(destination: Path, key: tuple, payload: tuple, timeout: float) -> bool:
+    with closing(sqlite3.connect(destination, timeout=timeout)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS intents (
             workspace TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
@@ -151,7 +170,7 @@ def stage(soul: Path, workspace: Path, codex_home: Path, event: dict, in_workspa
             """INSERT OR IGNORE INTO intents SELECT ?,?,?,?,?,?,?
                  WHERE (SELECT COUNT(*) FROM intents) < ?
                     AND NOT EXISTS (SELECT 1 FROM finalized WHERE workspace=? AND session_id=? AND turn_id=?)""",
-            (*key, path.relative_to(sessions).as_posix(), *ref[1:], _MAX_PENDING, *key),
+            (*key, *payload, _MAX_PENDING, *key),
         ).rowcount
     return inserted == 1
 

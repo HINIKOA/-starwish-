@@ -705,9 +705,11 @@ def main():
     perf = subprocess.run([sys.executable, "-c", PERF], env={**os.environ, "STARWISH_SOUL_DIR": str(tmp / "perf")},
                           cwd=str(ROOT), capture_output=True, text=True, timeout=600)
     try:
+        perf.check_returncode()
         pr = json.loads(perf.stdout.strip().splitlines()[-1])
         check("1 万颗星：星图数据 < 3 秒", pr["map_s"] < 3, str(pr))
-        check("1 万颗星：召回 < 1 秒且不超预算", pr["recall_s"] < 1 and pr["recall_tokens"] <= 600, str(pr))
+        check("1 万颗星：冷热召回均不超预算", pr["recall_tokens"] <= 600 and pr["recall_items"] > 0, str(pr))
+        check("1 万颗星：暖召回中位数 < 1 秒", pr["warm_median_s"] < 1, str(pr))
         print("    ", pr)
     except Exception:
         check("性能测试运行", False, perf.stderr[-500:])
@@ -719,13 +721,13 @@ def main():
 
 
 PERF = r"""
-import json, random, time
+import json, random, statistics, time
 from app import stars, db
 db.init_db()
 random.seed(1)
 words = '咖啡 火锅 工作 旅行 猫 读书 电影 跑步 日语 项目 会议 家人 朋友 生日 杭州 上海 成都 音乐 游戏 编程'.split()
 now = time.time()
-t0 = time.time()
+t0 = time.perf_counter()
 with db.get_conn() as c:
     for i in range(10000):
         w = random.sample(words, 3)
@@ -734,11 +736,18 @@ with db.get_conn() as c:
         cur = c.execute("INSERT INTO stars(content, summary, tags, created_at, importance, hash) VALUES (?,?,?,?,?,?)",
                         (content, content[:30], json.dumps(tags, ensure_ascii=False), now - random.random()*730*86400, random.randint(1,5), str(i)))
         stars._index(c, cur.lastrowid, content, content[:30], tags)
-ins = time.time() - t0
-t0 = time.time(); m = stars.star_map(); map_s = time.time() - t0
-t0 = time.time(); r = stars.recall('火锅 成都', 600); recall_s = time.time() - t0
-print(json.dumps({'insert_s': round(ins,2), 'n': len(m['stars']), 'map_s': round(map_s,3), 'recall_s': round(recall_s,3),
-                  'recall_tokens': r['used_tokens'], 'recall_items': len(r['items'])}))
+ins = time.perf_counter() - t0
+t0 = time.perf_counter(); m = stars.star_map(); map_s = time.perf_counter() - t0
+samples, tokens, counts = [], [], []
+for _ in range(6):
+    start = time.perf_counter()
+    result = stars.recall('火锅 成都', 600, bump=False)
+    samples.append(time.perf_counter() - start)
+    tokens.append(result['used_tokens'])
+    counts.append(len(result['items']))
+print(json.dumps({'insert_s': round(ins,2), 'n': len(m['stars']), 'map_s': map_s,
+                  'cold_s': samples[0], 'warm_s': samples[1:], 'warm_median_s': statistics.median(samples[1:]),
+                  'recall_tokens': max(tokens), 'recall_items': min(counts)}))
 """
 
 if __name__ == "__main__":

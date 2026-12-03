@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import contextmanager
 
-from .. import config
 from ..db import get_conn
-
-_ready_for: str | None = None
+from ..snapshot_guard import soul_guard
 
 DDL = """
 CREATE TABLE IF NOT EXISTS watch_tasks (
@@ -42,24 +41,17 @@ STATUS = ("open", "closed", "failed")
 
 
 def _ensure(c) -> None:
-    global _ready_for
-    if _ready_for != str(config.DB_PATH):
+    if c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('watch_tasks','watch_fragments')"
+                 ).fetchone()[0] != 2:
         c.executescript(DDL)
-        _ready_for = str(config.DB_PATH)
 
 
+@contextmanager
 def conn():
     """with store.conn() as c: …（自动建表）"""
-    class _C:
-        def __enter__(self):
-            self.cm = get_conn()
-            c = self.cm.__enter__()
-            _ensure(c)
-            return c
-
-        def __exit__(self, *a):
-            return self.cm.__exit__(*a)
-    return _C()
+    with get_conn() as c:
+        _ensure(c)
+        yield c
 
 
 def task_key(client: str, session_id: str, key: str) -> str:
@@ -82,6 +74,7 @@ def get_task(tid: int) -> dict | None:
     return {**dict(r), "fragments": [dict(f) for f in frags]}
 
 
+@soul_guard()
 def upsert_fragment(client: str, session_id: str, tkey: str, text: str, category: str, status: str,
                     cwd: str = "", turn_ts: str = "", title: str = "") -> dict:
     """加一条碎片。任务已闭环 / 失败后又出现同名任务 → 重新打开。返回任务（含碎片）。"""
@@ -104,6 +97,7 @@ def upsert_fragment(client: str, session_id: str, tkey: str, text: str, category
     return get_task(tid)
 
 
+@soul_guard()
 def update_task(tid: int, **fields) -> dict:
     allowed = {"title", "category", "status", "star_id", "skill_name", "result"}
     fields = {k: v for k, v in fields.items() if k in allowed}

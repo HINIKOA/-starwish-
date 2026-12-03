@@ -33,19 +33,20 @@ def complete_end(data: bytes, base: int) -> int:
 
 def iso(ts) -> str:
     """各种时间戳 → ISO 8601（带时区）。"""
-    if ts is None or ts == "":
+    if isinstance(ts, bool):
         return ""
     if isinstance(ts, (int, float)):
-        v = ts / 1000 if ts > 1e11 else ts
         try:
+            v = ts / 1000 if ts > 1e11 else ts
             return datetime.fromtimestamp(v, timezone.utc).astimezone().isoformat(timespec="seconds")
         except (OverflowError, OSError, ValueError):
             return ""
-    s = str(ts)
+    if not isinstance(ts, str):
+        return ""
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone().isoformat(timespec="seconds")
-    except Exception:
-        return s
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().isoformat(timespec="seconds")
+    except (ValueError, OverflowError, OSError):
+        return ts
 
 
 class Builder:

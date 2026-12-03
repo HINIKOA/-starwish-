@@ -13,6 +13,7 @@ import time
 
 from . import config, context, fusion, jobs, maintenance, stars
 from .db import get_conn, log_event
+from .snapshot_guard import soul_guard
 
 META_TAGS = {"未闭环", "任务", "偏好", "失败", "对话", "已闭环", "宇宙之眼", "融合"}
 ACTIVE = "deleted_at IS NULL AND fused_into IS NULL"
@@ -58,6 +59,7 @@ def history_path():
     return d / "organizer.json"
 
 
+@soul_guard()
 def load_history() -> list[dict]:
     """整理时的累计上下文（之前的分类决定），到阈值自动压缩。"""
     p = history_path()
@@ -68,6 +70,7 @@ def load_history() -> list[dict]:
         return []
 
 
+@soul_guard()
 def save_history(msgs: list[dict]) -> None:
     p = history_path()
     tmp = p.with_suffix(".tmp")
@@ -195,6 +198,7 @@ def _apply_merge(c, m: dict) -> int:
     return cur.rowcount
 
 
+@soul_guard()
 def organize(cfg: dict | None = None, use_llm: bool = True, fuse: bool = True, max_batches: int = 20,
              merge_categories: bool = True) -> dict:
     with _work_lock:
@@ -238,7 +242,8 @@ def _organize(cfg: dict | None, use_llm: bool, fuse: bool, max_batches: int, mer
                                                    extra_tokens=context.estimate_tokens(prompt))
             if info:
                 res["compacted"] = res.get("compacted", 0) + 1
-            data = context.main_complete(hist + [{"role": "user", "content": prompt}], model_cfg)
+            data = context.main_complete(hist + [{"role": "user", "content": prompt}], model_cfg,
+                                         effort=config.model_effort(cfg, "maintain"))
             reply = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
             out = maintenance.parse_json(reply)
             if not isinstance(out, dict):

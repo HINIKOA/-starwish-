@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 from .. import config
 from ..db import get_conn
+from ..snapshot_guard import soul_guard
 
 LEASE_SECONDS = 300
 
@@ -24,7 +25,7 @@ class ReviewBatch(NamedTuple):
 @contextmanager
 def read_snapshot(timeout: float = 0.25):
     uri = config.DB_PATH.as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db:
+    with soul_guard(), closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db:
         db.execute("BEGIN")
         yield db
 

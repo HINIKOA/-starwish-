@@ -138,7 +138,7 @@ def list_models(base_url: str, api_key: str, protocol: str = "openai", timeout: 
 
 
 def check(base_url: str, api_key: str, protocol: str = "openai", model: str = "", kind: str = "",
-          timeout: float = 30) -> dict:
+          timeout: float = 30, *, effort: str = "default") -> dict:
     """检测：没给模型 → 只验证 Key（拉模型列表）；给了模型 → 真的发一句话（向量模型发一条 embeddings）。"""
     base = norm_base(base_url)
     if not model:
@@ -157,13 +157,15 @@ def check(base_url: str, api_key: str, protocol: str = "openai", model: str = ""
         from . import upstream
         if protocol == "anthropic" and not base.endswith("/v1"):
             base = base + "/v1"
-        # Responses 接口的最小输出是 16；其余协议同样给 16
-        data = upstream.complete(protocol, base, api_key, {"model": model, "max_tokens": 16,
-                                 "messages": [{"role": "user", "content": "回复：好"}]}, timeout=timeout)
+        request = {"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "回复：好"}]}
+        if effort != "default":
+            request.update(max_tokens=1024, reasoning_effort=effort)
+        data = upstream.complete(protocol, base, api_key, request, timeout=timeout)
         msg = (data.get("choices") or [{}])[0].get("message") or {}
         text = msg.get("content") or msg.get("reasoning_content") or ""
         ms = int((time.time() - t0) * 1000)
-        return {"ok": True, "ms": ms, "reply": (text or "").strip()[:40], "msg": f"模型可用，{ms} 毫秒"}
+        note = "（所选思考等级不被接受，已按模型默认重试）" if data.get("effort_dropped") else ""
+        return {"ok": True, "ms": ms, "reply": (text or "").strip()[:40], "msg": f"模型可用，{ms} 毫秒{note}"}
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(_explain(e, base)) from None
 

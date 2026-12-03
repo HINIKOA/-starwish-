@@ -12,7 +12,7 @@ import difflib
 import json
 
 from .. import config
-from .store import SECTIONS
+from .store import SECTIONS, write_lock
 
 CHANGE_TYPES = ("core_change", "core_edit", "core_lock")
 
@@ -34,15 +34,15 @@ def _iter_raw():
     p = config.EVENTS_PATH
     if not p.exists():
         return
-    with open(p, "r", encoding="utf-8") as f:
+    with open(p, "rb") as f:
         for ln in f:
-            if '"core_' not in ln:  # 快速过滤，日志很大时也很快
+            if b'"core_' not in ln:
                 continue
             try:
                 e = json.loads(ln)
             except Exception:
                 continue
-            if e.get("type") in CHANGE_TYPES:
+            if isinstance(e, dict) and e.get("type") in CHANGE_TYPES:
                 yield e
 
 
@@ -65,8 +65,12 @@ def _normalize(e: dict, legacy_no: list[int]) -> dict:
             "rollbackable": True}
 
 
+@write_lock()
 def all_entries() -> list[dict]:
     """时间正序的全部核心记忆历史。"""
+    from .proposals import recover_pending_decisions
+
+    recover_pending_decisions()
     n = [0]
     return [_normalize(e, n) for e in _iter_raw()]
 

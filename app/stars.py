@@ -14,6 +14,7 @@ from . import archive, config, semantic, stars_retrieval
 from .db import (estimate_tokens, fts_query, get_conn, jaccard, log_event,
                  query_terms, tok_string)
 from . import db as _db
+from .snapshot_guard import soul_guard
 
 FIELDS = ("id", "content", "summary", "tags", "created_at", "updated_at", "last_recalled_at",
           "recall_count", "importance", "boost", "source", "session", "deleted_at", "fused_into", "generation", "fused_from",
@@ -97,6 +98,7 @@ def _reembed(conn, sid: int, text: str) -> None:
         pass
 
 
+@soul_guard()
 def add_star(content: str, summary: str = "", tags=None, importance: int = 3, source: str = "",
              session: str = "", created_at: float | None = None, merge_near: bool = False,
              actor: str = "api", *, major: str = "", minor: str = "", classify: bool = True,
@@ -214,6 +216,7 @@ def get_star(sid: int, include_deleted: bool = True) -> dict | None:
         return to_dict(r)
 
 
+@soul_guard()
 def update_star(sid: int, **fields) -> dict:
     allowed = {"content", "summary", "tags", "importance"}
     fields = {k: v for k, v in fields.items() if k in allowed and v is not None}
@@ -240,6 +243,7 @@ def update_star(sid: int, **fields) -> dict:
     return new
 
 
+@soul_guard()
 def adjust_boost(sid: int, factor: float) -> dict:
     with get_conn() as c:
         r = c.execute("SELECT boost FROM stars WHERE id=?", (sid,)).fetchone()
@@ -251,6 +255,7 @@ def adjust_boost(sid: int, factor: float) -> dict:
     return get_star(sid)
 
 
+@soul_guard()
 def soft_delete(sid: int, restore: bool = False) -> dict:
     with get_conn() as c:
         if not c.execute("SELECT 1 FROM stars WHERE id=?", (sid,)).fetchone():
@@ -293,10 +298,11 @@ def star_map() -> dict:
 
 # ---------------- 检索与召回 ----------------
 
-def _candidates(conn, query: str, cfg: dict, limit: int = 200, *, for_recall: bool = False) -> dict[int, float]:
+def _candidates(conn, query: str, cfg: dict, limit: int = 200, *, for_recall: bool = False,
+                scope_ids: set[int] | None = None, trace: dict | None = None) -> dict[int, float]:
     """返回 {id: 相关度(0~1]}。FTS5(bm25) 为主；可选语义检索并入；都没有则 LIKE 兜底。"""
     if for_recall:
-        return stars_retrieval.candidates(conn, query, cfg, limit)
+        return stars_retrieval.candidates(conn, query, cfg, limit, scope_ids=scope_ids, trace=trace)
     rel: dict[int, float] = {}
     q = fts_query(query)
     if q and _db.FTS_OK:
@@ -343,7 +349,8 @@ def search(query: str, limit: int = 5000) -> list[dict]:
         rel = _candidates(c, query, cfg, limit)
         if not rel:
             return []
-        rows = c.execute(f"SELECT * FROM stars WHERE id IN ({','.join('?' * len(rel))})", list(rel)).fetchall()
+        rows = c.execute(f"SELECT * FROM stars WHERE deleted_at IS NULL AND fused_into IS NULL "
+                         f"AND id IN ({','.join('?' * len(rel))})", list(rel)).fetchall()
         out = []
         for r in rows:
             d = to_dict(r, cfg, now, full=False)
@@ -355,10 +362,17 @@ def search(query: str, limit: int = 5000) -> list[dict]:
 
 def recall_index() -> dict:
     """第一层：极简索引（几十个 token）。"""
+    scope = os.environ.get("STARWISH_WATCH_CODEX_ONLY_SESSION")
     with get_conn() as c:
-        n = c.execute("SELECT COUNT(*), MIN(created_at), MAX(created_at) FROM stars WHERE deleted_at IS NULL AND fused_into IS NULL").fetchone()
-        tag_rows = c.execute("SELECT tags FROM stars WHERE deleted_at IS NULL AND fused_into IS NULL").fetchall()
-        pend = c.execute("SELECT COUNT(*) FROM proposals WHERE status='pending'").fetchone()[0]
+        c.execute("BEGIN")
+        active = " FROM stars WHERE deleted_at IS NULL AND fused_into IS NULL"
+        params = ()
+        if scope is not None:
+            active += " AND id IN (SELECT value FROM json_each(?))"
+            params = (json.dumps(sorted(_watch_scope_ids(c, scope))),)
+        n = c.execute("SELECT COUNT(*), MIN(created_at), MAX(created_at)" + active, params).fetchone()
+        tag_rows = c.execute("SELECT tags" + active, params).fetchall()
+        pend = c.execute("SELECT COUNT(*) FROM proposals WHERE status='pending'").fetchone()[0] if scope is None else 0
     counts: dict[str, int] = {}
     for r in tag_rows:
         for t in json.loads(r[0] or "[]"):
@@ -397,6 +411,15 @@ def watch_origin(c, row, memo: dict[int, str | None]) -> str | None:
     except (TypeError, ValueError, RecursionError):
         return None
     return memo[sid]
+
+
+def _watch_scope_ids(conn, session: str) -> set[int]:
+    rows = conn.execute(
+        "SELECT id, source, session, fused_from FROM stars WHERE deleted_at IS NULL AND fused_into IS NULL "
+        "AND (session=? OR fused_from NOT IN ('', '[]'))", (session,)
+    ).fetchall()
+    memo: dict[int, str | None] = {}
+    return {row["id"] for row in rows if watch_origin(conn, row, memo) == session}
 
 
 _CURRENT_VERSION = re.compile(r"现在|现行|当前|最新|新版|改(?:版|规则)后|更新后|调整后")
@@ -628,7 +651,9 @@ def _clip_recall_summary(prefix: str, summary: str, remaining: int, query: str) 
     return summary[:lo].rstrip() + "…" if lo >= 8 else ""
 
 
-def recall(query: str, budget_tokens: int | None = None, bump: bool = True, limit_candidates: int = 200) -> dict:
+@soul_guard()
+def recall(query: str, budget_tokens: int | None = None, bump: bool = True, limit_candidates: int = 200,
+           *, trace: dict | None = None, max_items: int | None = None) -> dict:
     """第二层：在 token 预算内返回排好序的星星摘要。排序 = 相关度 × (1 + w × 亮度归一)。"""
     cfg = config.load_config()
     budget = max(0, int(cfg["memory"].get("recall_budget_default", 600) if budget_tokens is None else budget_tokens))
@@ -637,7 +662,7 @@ def recall(query: str, budget_tokens: int | None = None, bump: bool = True, limi
     query = (query or "").strip()
     header = "【星愿·相关记忆】(#编号 日期 摘要；需要全文可调用 recall_detail)"
     items = []
-    if not budget:
+    if not budget or (max_items is not None and max_items <= 0):
         return {"query": query, "budget_tokens": budget, "used_tokens": 0, "items": [], "text": ""}
     scope = os.environ.get("STARWISH_WATCH_CODEX_ONLY_SESSION")
     if scope is not None and _REAL_PROFILE_QUERY.search(query):
@@ -645,14 +670,22 @@ def recall(query: str, budget_tokens: int | None = None, bump: bool = True, limi
                 "reason": "synthetic_session_scope"}
     requested_works = _work_titles(query)
     with get_conn() as c:
+        scope_ids = _watch_scope_ids(c, scope) if scope is not None else None
         if query:
-            rel = _candidates(c, query, cfg, limit_candidates, for_recall=True)
+            rel = _candidates(c, query, cfg, limit_candidates, for_recall=True,
+                              scope_ids=scope_ids, trace=trace)
         else:
             rel = {}
         if rel:
-            rows = c.execute(f"SELECT * FROM stars WHERE id IN ({','.join('?' * len(rel))})", list(rel)).fetchall()
+            rows = c.execute(f"SELECT * FROM stars WHERE deleted_at IS NULL AND fused_into IS NULL "
+                             f"AND id IN ({','.join('?' * len(rel))})", list(rel)).fetchall()
         elif not query:
-            rows = c.execute("SELECT * FROM stars WHERE deleted_at IS NULL AND fused_into IS NULL ORDER BY created_at DESC LIMIT 300").fetchall()
+            scope_sql = " AND id IN (SELECT value FROM json_each(?))" if scope_ids is not None else ""
+            scope_params = (json.dumps(sorted(scope_ids)),) if scope_ids is not None else ()
+            rows = c.execute(
+                "SELECT * FROM stars WHERE deleted_at IS NULL AND fused_into IS NULL" + scope_sql
+                + " ORDER BY created_at DESC LIMIT 300", scope_params
+            ).fetchall()
         else:
             rows = []
         scored = []
@@ -668,6 +701,8 @@ def recall(query: str, budget_tokens: int | None = None, bump: bool = True, limi
         scored.sort(key=lambda x: -x[0])
         _prefer_current_revision(query, scored)
         ambiguity = _competing_work_titles(query, scored)
+        if trace is not None:
+            trace["ranked_ids"] = [row["id"] for _, _, row in scored]
         if ambiguity:
             clarification = _clarification_for_works(ambiguity, budget)
             return {"query": query, "budget_tokens": budget, "used_tokens": estimate_tokens(clarification),
@@ -680,9 +715,15 @@ def recall(query: str, budget_tokens: int | None = None, bump: bool = True, limi
                 summary, evidence_id = f"历史版本（父星 #{older['id']}）：{older['summary']}", older["id"]
             else:
                 summary, evidence_id = _fallback_fusion_evidence(c, query, r) if r["fused_from"] else (r["summary"], None)
-                if evidence_id is None and not _FALLBACK_FUSION.match(r["content"]):
-                    summary = _excerpt_for_recall(query, summary, r["content"])
+            if evidence_id is not None and _fusion_evidence(c, r, evidence_id, scope, origins) is None:
+                summary, evidence_id = r["summary"], None
+            if evidence_id is None and not _FALLBACK_FUSION.match(r["content"]):
+                summary = _excerpt_for_recall(query, summary, r["content"])
             prefix = f"#{r['id']} {day} "
+            if evidence_id is not None:
+                with_evidence = prefix + f"[来源#{evidence_id}] "
+                if estimate_tokens(text + "\n" + with_evidence + summary) <= budget:
+                    prefix = with_evidence
             candidate = text + "\n" + prefix + summary
             if estimate_tokens(candidate) > budget:
                 summary = _clip_recall_summary(prefix, summary, budget - estimate_tokens(text), query) if not items else ""
@@ -693,10 +734,11 @@ def recall(query: str, budget_tokens: int | None = None, bump: bool = True, limi
                     continue
             text = candidate
             items.append({"id": r["id"], "date": day, "summary": summary, "score": round(score, 4),
-                          "brightness": b, "tags": json.loads(r["tags"] or "[]")})
+                          "brightness": b, "tags": json.loads(r["tags"] or "[]"),
+                          "provenance": {"root_id": r["id"], "evidence_id": evidence_id or r["id"]}})
             if evidence_id is not None:
                 items[-1]["evidence_id"] = evidence_id
-            if estimate_tokens(text) >= budget:
+            if estimate_tokens(text) >= budget or (max_items is not None and len(items) >= max_items):
                 break
         if bump and items:
             ids = [i["id"] for i in items]
@@ -712,20 +754,100 @@ def recall(query: str, budget_tokens: int | None = None, bump: bool = True, limi
     return {"query": query, "budget_tokens": budget, "used_tokens": tokens, "items": items, "text": text}
 
 
+def _member_ids(row) -> list[int]:
+    try:
+        data = json.loads(row["fused_from"] or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list) or any(type(i) is not int or i <= 0 for i in data):
+        return []
+    return list(dict.fromkeys(data))
+
+
+def _fusion_evidence(conn, root, leaf_id: int, scope: str | None, origins: dict[int, str | None]):
+    """Resolve a live ancestor chain, checking both directions of every fusion edge."""
+    leaf = conn.execute("SELECT * FROM stars WHERE id=? AND deleted_at IS NULL", (leaf_id,)).fetchone()
+    row, seen = leaf, set()
+    while row is not None and len(seen) < 32:
+        sid = row["id"]
+        if sid in seen or (scope is not None and watch_origin(conn, row, origins) != scope):
+            break
+        if sid == root["id"]:
+            return leaf
+        seen.add(sid)
+        parent_id = row["fused_into"]
+        if parent_id is None:
+            break
+        parent = root if parent_id == root["id"] else conn.execute(
+            "SELECT * FROM stars WHERE id=? AND deleted_at IS NULL", (parent_id,)
+        ).fetchone()
+        if parent is None or sid not in _member_ids(parent):
+            break
+        row = parent
+    return None
+
+
+def _source_children(conn, row, scope: str | None, origins: dict[int, str | None]) -> list[int]:
+    children = []
+    for child_id in _member_ids(row)[:32]:
+        if child_id == row["id"]:
+            continue
+        child = conn.execute(
+            "SELECT id, source, session, fused_from FROM stars WHERE id=? AND fused_into=? AND deleted_at IS NULL",
+            (child_id, row["id"])
+        ).fetchone()
+        if child and (scope is None or watch_origin(conn, child, origins) == scope):
+            children.append(child_id)
+    return children
+
+
+def _detail_with_source(row, ref, root_id: int, children: list[int], raw_chars: int) -> dict:
+    raw = archive.read_excerpt(*ref, raw_chars) if ref else ""
+    location = {"status": "not_linked"}
+    if ref:
+        location = {"status": "verified" if raw else "unavailable"}
+        if raw:
+            location.update(start_line=ref["start_line"] + 1, end_line=ref["end_line"])
+    return {**to_dict(row), "raw": raw, "provenance": {
+        "root_id": root_id, "evidence_id": row["id"], "member_ids": children, "archive": location
+    }}
+
+
+@soul_guard()
+def recall_source(root_id: int, evidence_id: int, raw_chars: int = 4000) -> dict | None:
+    """Read an absorbed member through a visible root, without making the member independently visible."""
+    scope = os.environ.get("STARWISH_WATCH_CODEX_ONLY_SESSION")
+    origins: dict[int, str | None] = {}
+    with get_conn() as conn:
+        conn.execute("BEGIN")
+        root = conn.execute("SELECT * FROM stars WHERE id=? AND deleted_at IS NULL AND fused_into IS NULL",
+                            (root_id,)).fetchone()
+        if not root or (scope is not None and watch_origin(conn, root, origins) != scope):
+            return None
+        row = _fusion_evidence(conn, root, evidence_id, scope, origins)
+        if row is None:
+            return None
+        ref = _archive_ref(conn, evidence_id)
+        children = _source_children(conn, row, scope, origins)
+    return _detail_with_source(row, ref, root_id, children, raw_chars)
+
+
+@soul_guard()
 def recall_detail(sid: int, bump: bool = True, raw_chars: int = 4000) -> dict | None:
     """第三层：单颗星的全文 + 原始对话片段（如有）。"""
     with get_conn() as c:
         if bump:
             c.execute("BEGIN IMMEDIATE")
         r = c.execute("SELECT * FROM stars WHERE id=? AND deleted_at IS NULL AND fused_into IS NULL", (sid,)).fetchone()
-        if not r:
+        scope = os.environ.get("STARWISH_WATCH_CODEX_ONLY_SESSION")
+        if not r or (scope is not None and watch_origin(c, r, {}) != scope):
             return None
         if bump:
             c.execute("UPDATE stars SET recall_count=recall_count+1, last_recalled_at=? WHERE id=?", (time.time(), sid))
             r = c.execute("SELECT * FROM stars WHERE id=?", (sid,)).fetchone()
         ref = _archive_ref(c, sid)
-    d = to_dict(r)
-    d["raw"] = archive.read_excerpt(*ref, raw_chars) if ref else ""
+        children = _source_children(c, r, scope, {})
+    d = _detail_with_source(r, ref, sid, children, raw_chars)
     if bump:
         log_event("recall_detail", id=sid)
     return d
@@ -736,18 +858,21 @@ def _archive_ref(conn, sid: int):
                         (sid,)).fetchone()
 
 
+@soul_guard()
 def raw_excerpt(sid: int, limit: int) -> str:
     with get_conn() as conn:
         ref = _archive_ref(conn, sid)
     return archive.read_excerpt(*ref, limit) if ref else ""
 
 
+@soul_guard()
 def stats() -> dict:
     from . import core
 
     cfg = config.load_config()
     today0 = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     with get_conn() as c:
+        memory_tokens = _db.active_memory_tokens(c)
         total = c.execute("SELECT COUNT(*) FROM stars WHERE deleted_at IS NULL AND fused_into IS NULL").fetchone()[0]
         deleted = c.execute("SELECT COUNT(*) FROM stars WHERE deleted_at IS NOT NULL").fetchone()[0]
         today = c.execute("SELECT COUNT(*) FROM stars WHERE deleted_at IS NULL AND fused_into IS NULL AND created_at>=?", (today0,)).fetchone()[0]
@@ -762,6 +887,7 @@ def stats() -> dict:
     return {
         "total": total, "deleted": deleted, "today": today, "pending_proposals": pend,
         "core_tokens": ct, "recall_budget": budget, "avg_recall_tokens": avg,
+        "active_memory_tokens": memory_tokens,
         "est_tokens_per_turn": ct + (avg if avg is not None else budget),
         "from": rng[0], "to": rng[1], "fts": _db.FTS_OK, "jieba": _db.HAS_JIEBA,
         "fused": fused, "absorbed": absorbed,

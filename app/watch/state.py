@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 from .. import config
+from ..snapshot_guard import soul_guard
 
 _lock = threading.RLock()
 
@@ -35,6 +36,7 @@ class State:
         self.data = {"files": {}, "clients": {}, "dbs": {}}
         self.load()
 
+    @soul_guard()
     def load(self):
         with _lock:
             p = offsets_path()
@@ -46,6 +48,7 @@ class State:
                 except Exception:
                     pass
 
+    @soul_guard()
     def save(self):
         with _lock:
             p = offsets_path()

@@ -12,7 +12,7 @@ import time
 
 from ..db import log_event
 from . import history
-from .store import (SECTIONS, WRITE_LOCK, ConfirmRequiredError, CoreLockedError, load_core, norm_section,
+from .store import (SECTIONS, write_lock, ConfirmRequiredError, CoreLockedError, load_core, norm_section,
                     sections_of, write_core)
 
 # 来源渠道（写进日志，面板里按中文显示）
@@ -56,7 +56,7 @@ def apply_change(changes: dict, source: str, actor: str = "owner", note: str = "
                  instruction: str = "", respect_lock: bool = True, extra: dict | None = None) -> dict:
     """changes: {section: (content, mode)} 或 {section: content}（替换）。
     返回 {"applied": bool, "rev": int, "changed": [...], "core": {...}}"""
-    with WRITE_LOCK:
+    with write_lock():
         core = load_core()
         if respect_lock and core.get("locked"):
             raise CoreLockedError("核心记忆已上锁，请先在面板「核心记忆」模块里解锁")
@@ -100,16 +100,17 @@ def set_section(section: str, content: str, confirm: bool, actor: str = "owner",
 def set_lock(locked: bool, confirm: bool, source: str = "panel", note: str = "") -> dict:
     if not confirm:
         raise ConfirmRequiredError("更改锁定状态需要 confirm=true")
-    with WRITE_LOCK:
+    with write_lock():
         core = load_core()
         core["locked"] = bool(locked)
         write_core(core)
-    log_event("core_lock", locked=bool(locked), rev=core["rev"], source=source, note=note or "")
+        log_event("core_lock", locked=bool(locked), rev=core["rev"], source=source, note=note or "")
     return core
 
 
 # ---------------- 回滚 / 撤销 ----------------
 
+@write_lock()
 def rollback(rev: int | None = None, confirm: bool = False, mode: str = "to", source: str = "panel",
              legacy_no: int | None = None, note: str = "") -> dict:
     """mode="to"：回到第 rev 版修改后的状态（rev=0 表示最初的空白）；
@@ -135,6 +136,7 @@ def rollback(rev: int | None = None, confirm: bool = False, mode: str = "to", so
     return res
 
 
+@write_lock()
 def undo_last(source: str = "command") -> dict:
     """撤销最近一次还没被撤销过的修改。"""
     entries = [x for x in history.all_entries() if x["kind"] != "lock" and x.get("changed")]

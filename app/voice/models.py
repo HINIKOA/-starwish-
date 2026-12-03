@@ -12,8 +12,10 @@ import os
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -22,13 +24,17 @@ from .. import config
 from ..db import log_event
 
 RELEASE_BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
+CAMPLUS_COMMIT = "3b5eb92b942ace929e479b6987108d291438547f"
+CAMPLUS_SHA256 = "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
+PYANNOTE_COMMIT = "9403a6902bb58e3d5ae8c7e77c3422de279db2e0"
 
 MODELS = {
     "embedding": {
         "title": "CAM++ 中英声纹模型（3D-Speaker，Apache-2.0）",
         "file": "campplus_zh_en_advanced.onnx",
         "path": "speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
-        "size": 28281164,
+        "size": 28281165,
+        "sha256": CAMPLUS_SHA256,
         "license": "Apache-2.0",
     },
     "segmentation": {
@@ -36,6 +42,7 @@ MODELS = {
         "file": "pyannote_segmentation_3_0_int8.onnx",
         "path": "speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
         "member": "model.int8.onnx",
+        "sha256": "d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d",
         "size": 6958444,       # 压缩包大小；解出来的 int8 模型约 1.5MB
         "license": "MIT",
     },
@@ -113,39 +120,95 @@ def _url(path: str, vcfg: dict) -> str:
     return url
 
 
+def _candidate_urls(kind: str, vcfg: dict) -> list[str]:
+    path = MODELS[kind]["path"]
+    urls = [_url(path, vcfg)]
+    if os.environ.get("STARWISH_VOICE_MODEL_BASE") or vcfg.get("model_base_url"):
+        return urls
+    urls.append(f"{RELEASE_BASE}/{path}")
+    if kind == "embedding":
+        artifact = f"/csukuangfj/speaker-embedding-models/resolve/{CAMPLUS_COMMIT}/{path.rsplit('/', 1)[-1]}"
+    else:
+        artifact = f"/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/{PYANNOTE_COMMIT}/model.int8.onnx"
+    urls.extend(f"https://{host}{artifact}" for host in ("huggingface.co", "hf-mirror.com"))
+    return list(dict.fromkeys(urls))
+
+
+def _probe(url: str) -> float | None:
+    start = time.perf_counter()
+    try:
+        with httpx.Client(follow_redirects=True, timeout=3, max_redirects=4) as client:
+            with client.stream("HEAD", url) as response:
+                return time.perf_counter() - start if 200 <= response.status_code < 300 else None
+    except (httpx.HTTPError, httpx.InvalidURL):
+        return None
+
+
+def probe_sources(urls: list[str]) -> list[tuple[str, float | None]]:
+    """Rank successful HEAD requests first; keep inconclusive sources as fallbacks."""
+    if not urls:
+        return []
+    with ThreadPoolExecutor(max_workers=min(4, len(urls))) as executor:
+        results = list(zip(urls, executor.map(_probe, urls)))
+    return sorted(results, key=lambda item: float("inf") if item[1] is None else item[1])
+
+
+def _verified_payload(url: str, m: dict, name: str) -> bytes:
+    buf = io.BytesIO()
+    with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=120)) as response:
+        response.raise_for_status()
+        for chunk in response.iter_bytes(1 << 16):
+            buf.write(chunk)
+            if buf.tell() > m["size"]:
+                raise ValueError("模型下载大小超出预期")
+            _job(name, done=buf.tell())
+    data = buf.getvalue()
+    # GitHub serves the tarball; the pinned mirrors serve the same ONNX bytes directly.
+    if m.get("member") and data.startswith(b"BZh"):
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:bz2") as archive:
+            member = next((item for item in archive if item.isfile()
+                           and item.name.rsplit("/", 1)[-1] == m["member"]), None)
+            if not member or member.size > 8 << 20:
+                raise ValueError("压缩包里的模型缺失或大小不合法")
+            with archive.extractfile(member) as stream:
+                data = stream.read()
+    if hashlib.sha256(data).hexdigest() != m["sha256"]:
+        raise ValueError("模型 SHA-256 校验失败")
+    return data
+
+
 def _download(kind: str, vcfg: dict) -> None:
     m = MODELS[kind]
     name = f"model:{kind}"
     dest = model_path(kind)
-    url = _url(m["path"], vcfg)
-    _job(name, state="running", done=0, total=m["size"], url=url, error="")
-    try:
-        buf = io.BytesIO()
-        with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=120)) as r:
-            if r.status_code >= 400:
-                raise RuntimeError(f"HTTP {r.status_code}")
-            total = int(r.headers.get("content-length") or m["size"])
-            _job(name, total=total)
-            for chunk in r.iter_bytes(1 << 16):
-                buf.write(chunk)
-                _job(name, done=buf.tell())
-        data = buf.getvalue()
-        if m.get("member"):
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:bz2") as tf:
-                mem = next((x for x in tf.getmembers() if x.name.endswith("/" + m["member"]) or x.name == m["member"]), None)
-                if not mem:
-                    raise RuntimeError(f"压缩包里没有 {m['member']}")
-                data = tf.extractfile(mem).read()
-        if len(data) < 1000:
-            raise RuntimeError("下载的文件太小，可能被拦截了")
-        tmp = dest.with_suffix(".part")
-        tmp.write_bytes(data)
-        tmp.replace(dest)
-        _job(name, state="done", done=len(data), sha256=hashlib.sha256(data).hexdigest()[:16])
+    _job(name, state="running", done=0, total=m["size"], url="", error="")
+    failures = []
+    urls = _candidate_urls(kind, vcfg)
+    for url, _ in probe_sources(urls) if len(urls) > 1 else [(urls[0], None)]:
+        _job(name, done=0, url=url)
+        try:
+            data = _verified_payload(url, m, name)
+        except (httpx.HTTPError, httpx.InvalidURL, tarfile.TarError, OSError, ValueError) as exc:
+            failures.append(type(exc).__name__ + (f": {exc}" if isinstance(exc, ValueError) else ""))
+            continue
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=f".{dest.name}.", delete=False) as stream:
+                tmp = Path(stream.name)
+                stream.write(data)
+            tmp.replace(dest)
+        except OSError as exc:
+            failures.append(str(exc))
+            break
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+        _job(name, state="done", done=len(data), sha256=m["sha256"][:16])
         log_event("voice_model_download", kind=kind, bytes=len(data))
-    except Exception as e:  # noqa: BLE001
-        _job(name, state="error", error=str(e)[:200])
-        log_event("voice_model_download_failed", kind=kind, error=str(e)[:200])
+        return
+    error = "；".join(failures)[-200:]
+    _job(name, state="error", error=error)
+    log_event("voice_model_download_failed", kind=kind, error=error)
 
 
 def _pip(vcfg: dict) -> None:

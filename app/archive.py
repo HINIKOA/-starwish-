@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from . import config
 from .db import log_event
+from .snapshot_guard import soul_guard
 
 _lock = threading.Lock()
 
@@ -30,6 +31,7 @@ def _content_text(content) -> str:
     return "" if content is None else str(content)
 
 
+@soul_guard()
 def append_messages(messages: list[dict], session: str = "", source: str = "api", day: str | None = None) -> str:
     """把一组消息追加到 archive/YYYY-MM-DD.jsonl，返回相对路径。"""
     config.ensure_dirs()
@@ -54,6 +56,7 @@ def append_messages(messages: list[dict], session: str = "", source: str = "api"
     return rel
 
 
+@soul_guard()
 def append_raw_file(rel_path: str, text: str) -> str:
     """导入的原始文本（如星汐 原始对话/*.txt）存到 archive/imported/...；已存在且内容相同则跳过，不同则追加。"""
     p = (config.ARCHIVE_DIR / "imported" / rel_path).resolve()
@@ -99,6 +102,7 @@ def range_digest(lines: list[str]) -> str:
     return hashlib.sha256("\n".join(line.rstrip("\r\n") for line in lines).encode("utf-8")).hexdigest()
 
 
+@soul_guard()
 def read_excerpt(rel: str, start: int, end: int, digest: str, limit: int) -> str:
     path = jsonl_path(rel)
     if not path or not 0 <= start < end or limit <= 0:

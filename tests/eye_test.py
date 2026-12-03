@@ -139,11 +139,14 @@ def main():
         check("前端：主人验证、采集能力检查与非空设置状态",
               all(k in js for k in ("eyeOwnerToken", "X-StarWish-Owner", "isSecureContext", "renderActiveTab")))
 
-        print("== 引擎解析（含千问预留接口）")
+        print("== 引擎解析（默认识图与旧版千问配置）")
         s0 = c.get("/api/eye/status").json()
         q = s0["engines"]["qwen_omni"]
-        check("千问默认 OpenAI 兼容地址", q["base_url"] == "https://maas.qianwenaiapi.com/compatible-mode/v1", q["base_url"])
-        check("千问默认模型 qwen3.8-omni-flash，未填 Key 时未就绪", q["model"] == "qwen3.8-omni-flash" and not q["ready"])
+        check("兼容视频接口默认跟随识图模型，未选模型时不发请求",
+              q["model_ref"] == "@default" and not q["ready"] and not q["base_url"] and not q["model"])
+        check("旧版千问配置仍保留 OpenAI 地址与模型预设",
+              s0["settings"]["qwen_base_url_openai"] == "https://maas.qianwenaiapi.com/compatible-mode/v1"
+              and s0["settings"]["qwen_model"] == "qwen3.8-omni-flash")
         check("千问 Anthropic 兼容地址已预置", s0["settings"]["qwen_base_url_anthropic"] == "https://maas.qianwenaiapi.com/apps/anthropic")
         check("通用帧模式：未配置时未就绪", not s0["engines"]["frame"]["ready"])
         c.put("/api/settings", json={"llm": {"base_url": U + "/v1", "api_key": "sk-mock-llm-123456", "model": "mock-vl"}})
@@ -158,7 +161,7 @@ def main():
         check("预检发的是一张图片", any(p.get("type") == "image_url" and p["image_url"]["url"].startswith("data:image/png") for p in probe))
         c.put("/api/settings", json={"eye": {"frame_base_url": U + "/v1", "frame_api_key": "sk-blind-000000", "frame_model": "blind-model"}})
         pf2 = c.post("/api/eye/preflight", json={"engine": "frame"}).json()
-        check("不会看图的模型预检失败并说明原因", (not pf2["ok"]) and "不支持读图" in pf2["reason"], str(pf2))
+        check("答错测试图时预检失败且不推断模型能力", not pf2["ok"] and "未答对测试图" in pf2["reason"], str(pf2))
         check("预检结果缓存在状态里", len(c.get("/api/eye/status").json()["preflight"]) >= 2)
         c.put("/api/settings", json={"eye": {"frame_base_url": "", "frame_api_key": "", "frame_model": ""}})
 
@@ -304,6 +307,23 @@ def main():
         })
         v = c.get("/api/eye/status").json()
         check("状态返回两项识图候选", [m["model"] for m in v["vision_choices"]] == ["mock-vl", "second-vl"])
+        before = v["settings"]["qwen_model_ref"]
+        probe_req = {"engine": "qwen_omni", "model_ref": "vision-fixture::second-vl", "video_mode": "video"}
+        mock.state.reject_video = False
+        tested = c.post("/api/eye/preflight", json=probe_req).json()
+        check("检测未保存的视频候选，实际发送合成帧", tested["ok"] and tested["transport"] == "video" and
+              tested["model"] == "second-vl" and any(p.get("type") == "video" and len(p["video"]) == 4
+              for p in mock.state.bodies[-1]["messages"][-1]["content"]))
+        mock.state.reject_video = True
+        fallback = c.post("/api/eye/preflight", json=probe_req).json()
+        mock.state.reject_video = False
+        check("视频不兼容时明确报告多图回退", fallback["ok"] and fallback["fallback"] and
+              fallback["transport"] == "images")
+        check("检测不会保存选择", c.get("/api/eye/status").json()["settings"]["qwen_model_ref"] == before)
+        c.put("/api/settings", json={"defaults": {"vision": "vision-fixture::mock-vl"},
+                                     "eye": {"qwen_model_ref": "@default"}})
+        shared = c.get("/api/eye/status").json()["engines"]["qwen_omni"]
+        check("视频模式可跟随总设置的默认识图模型", shared["ready"] and shared["model"] == "mock-vl")
         s3 = c.post("/api/eye/session/start", json={"title": "保留进行中"}).json()["id"]
         code, _, events = sse(c, {"session": s3, "text": "测试识图候选", "frames": [JPG]})
         check("通用帧实际请求选择的模型", code == 200 and events[0]["model"] == "second-vl" and

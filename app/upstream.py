@@ -51,6 +51,10 @@ def norm_effort(v) -> str:
     return v if v in EFFORTS else "default"
 
 
+def anthropic_effort_config(effort: str) -> dict:
+    return {"effort": _A_EFFORT[effort]}
+
+
 def _effort_of(body: dict) -> str:
     e = body.get("reasoning_effort")
     if isinstance(e, dict):           # 有人按 Responses 的写法传进来
@@ -189,7 +193,7 @@ def _to_anthropic(body: dict) -> dict:
     eff = _effort_of(body)
     if eff != "default":
         ae = _A_EFFORT[eff]
-        out["output_config"] = {"effort": ae}
+        out["output_config"] = anthropic_effort_config(eff)
         if not (body.get("max_tokens") or body.get("max_completion_tokens")):
             out["max_tokens"] = max(out["max_tokens"], _A_MIN_TOKENS.get(ae, out["max_tokens"]))
     elif body.get("temperature") is not None:     # Anthropic 只接受 0~1；开了思考等级就不传温度（思考时不允许改温度）
@@ -569,10 +573,10 @@ class StreamTranslator:
 
 
 # ---------------- 同步调用（后台整理 / 检测） ----------------
-def _effort_rejected(r) -> bool:
-    if r.status_code not in (400, 422):
+def effort_rejected(status: int, text: str) -> bool:
+    if status not in (400, 422):
         return False
-    t = r.text.lower()
+    t = text.lower()
     return any(k in t for k in _EFFORT_ERR)
 
 
@@ -583,7 +587,7 @@ def complete(protocol: str, base: str, key: str, body: dict, timeout: float = 12
     url, h, payload = build(protocol, base, key, body)
     r = httpx.post(url, json=payload, headers=h, timeout=timeout, follow_redirects=True)
     dropped = False
-    if _effort_of(body) != "default" and _effort_rejected(r):
+    if _effort_of(body) != "default" and effort_rejected(r.status_code, r.text):
         body = {k: v for k, v in body.items() if k != "reasoning_effort"}
         url, h, payload = build(protocol, base, key, body, session_id=h.get("x-opencode-session"))
         r = httpx.post(url, json=payload, headers=h, timeout=timeout, follow_redirects=True)

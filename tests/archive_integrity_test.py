@@ -16,7 +16,7 @@ def main():
         os.environ.update(STARWISH_SOUL_DIR=root, STARWISH_NO_DAILY="1", STARWISH_NO_WATCH="1",
                           STARWISH_NO_EMBED_BOOT="1")
         from fastapi.testclient import TestClient
-        from app import archive, config, core, maintenance, stars
+        from app import archive, config, core, fusion, maintenance, stars
         from app.db import get_conn
         from app.server import app
         from mcp_server import recall_detail
@@ -88,6 +88,50 @@ def main():
         p = config.SOUL_DIR / rel
         p.write_text(p.read_text("utf-8").replace("marker B only", "changed archive"), "utf-8")
         assert stars.recall_detail(sid, bump=False)["raw"] == ""
+
+        # Absorbed stars remain inaccessible directly, but a verified lineage can be followed.
+        evidence_rel = archive.append_messages([{"content": "verified source line"}], "target", "test", "2026-11-02")
+        evidence_file = config.SOUL_DIR / evidence_rel
+        lines = evidence_file.read_text("utf-8").splitlines()
+        leaf = stars.add_star("原始场景的两条约定", source="watch:codex", session="target",
+                              archive_ref=(evidence_rel, 0, 1, archive.range_digest(lines)), classify=False)["id"]
+        sibling = stars.add_star("同一会话中的补充场景", source="watch:codex", session="target", classify=False)["id"]
+        next_scene = stars.add_star("后续场景的记录", source="watch:codex", session="target", classify=False)["id"]
+        unrelated = stars.add_star("另一个会话的记录", source="watch:codex", session="other", classify=False)["id"]
+        parent = fusion.fuse([leaf, sibling], use_llm=False)["id"]
+        root_star = fusion.fuse([parent, next_scene], use_llm=False)["id"]
+        url = f"/api/recall/detail/{root_star}?evidence_id={leaf}"
+        assert client.get(f"/api/recall/detail/{leaf}").status_code == 404
+        assert remote.get(url).status_code == 403
+        detail = client.get(url).json()
+        assert detail["raw"] == "user: verified source line"
+        assert detail["provenance"] == {"root_id": root_star, "evidence_id": leaf, "member_ids": [],
+                                        "archive": {"status": "verified", "start_line": 1, "end_line": 1}}
+        assert json.loads(recall_detail(root_star, parent))["provenance"]["member_ids"] == [leaf, sibling]
+        assert stars.get_star(leaf)["recall_count"] == 0
+
+        # A reverse pointer without the parent's declared edge is not enough.
+        with get_conn() as c:
+            c.execute("UPDATE stars SET fused_into=? WHERE id=?", (root_star, unrelated))
+        assert client.get(f"/api/recall/detail/{root_star}?evidence_id={unrelated}").status_code == 404
+        with get_conn() as c:
+            c.execute("UPDATE stars SET fused_into=NULL WHERE id=?", (unrelated,))
+        mixed = fusion.fuse([root_star, unrelated], use_llm=False)["id"]
+        mixed_url = f"/api/recall/detail/{mixed}?evidence_id={leaf}"
+        with patch.dict(os.environ, {"STARWISH_WATCH_CODEX_ONLY_SESSION": "target"}):
+            assert client.get(mixed_url).status_code == 404
+        fusion.unfuse(mixed)
+        with patch.dict(os.environ, {"STARWISH_WATCH_CODEX_ONLY_SESSION": "target"}):
+            assert client.get(url).status_code == 200
+        config.update_config({"core": {"owner_token": "fixture-only-token"}})
+        assert "需要主人验证" in recall_detail(root_star, leaf)
+        assert client.get(url).status_code == 403
+        headers = {"X-StarWish-Owner": "fixture-only-token"}
+        evidence_file.write_text(evidence_file.read_text("utf-8").replace("verified source line", "edited"), "utf-8")
+        detail = client.get(url, headers=headers).json()
+        assert detail["raw"] == "" and detail["provenance"]["archive"] == {"status": "unavailable"}
+        stars.soft_delete(leaf)
+        assert client.get(url, headers=headers).status_code == 404
 
         # Same-session messages may still span multiple chunks.
         raw = json.dumps({"content": "x" * 3200, "session": "long", "source": "test"})

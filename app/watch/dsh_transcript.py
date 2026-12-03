@@ -17,14 +17,13 @@ def read_dsh_bytes(path: Path) -> bytes | None:
         return None
     out = bytearray()
     decoder = zstandard.ZstdDecompressor()
-    raw = path.read_bytes()
     try:
-        with decoder.stream_reader(raw, read_across_frames=True) as stream:
+        with path.open("rb") as raw, decoder.stream_reader(raw, read_across_frames=True) as stream:
             while chunk := stream.read(1 << 16):
                 out.extend(chunk)
     except zstandard.ZstdError:
-        # An active append can leave a partial frame; only complete lines are consumed.
-        pass
+        # Return a readable prefix, but never interpret a wholly unreadable file as empty.
+        return bytes(out) if out else None
     return bytes(out)
 
 

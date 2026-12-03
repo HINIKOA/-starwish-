@@ -17,6 +17,7 @@ from .. import config, jobs, maintenance
 from ..db import log_event
 from ..evolve import codex_review
 from . import codex_capture, notify_inbox, opencode_watch
+from .source_scope import SourceScope
 from .state import State, inbox_path
 from .transcript_capture import TranscriptCapture
 from .transcript_scan import TranscriptScan
@@ -116,16 +117,29 @@ class Watcher:
 
     # ---------------- 轮询 ----------------
     def poll_once(self, now: float | None = None) -> None:
-        now = now or time.time()
-        cfg = config.load_config()
-        policy = self._policy(cfg)
-        self.replay_inbox()
+        now = time.time() if now is None else now
+        policy = self._policy()
+        try:
+            self.replay_inbox()
+        except OSError as exc:
+            self.status["last_error"] = f"收件箱：{exc}"[:300]
         self._work.release()
+        self._poll_sources(policy, now)
+        self._schedule_codex_maintenance(policy, now)
+
+    def _poll_sources(self, policy: WatchPolicy, now: float) -> None:
         hot = policy.hot_days * 86400
         idle = policy.idle
-        for client, scope in self._discover_sources(policy, now):
-            if not scope.database:
-                self._transcripts.poll(client, now, hot, idle, scope)
+        for client in policy.enabled_clients():
+            try:
+                scope = self._refresh_source(policy, client, now)
+                if not scope.database:
+                    self._transcripts.poll(client, now, hot, idle, scope)
+            except OSError as exc:
+                self._cst(client)["last_error"] = str(exc)[:300]
+                self.status["last_error"] = f"{client} 轮询：{exc}"[:300]
+
+    def _schedule_codex_maintenance(self, policy: WatchPolicy, now: float) -> None:
         if codex_capture.enabled() and policy.enabled and now >= self.next_compact_check:
             self.next_compact_check = now + 60
             self.enqueue("compact", "codex")
@@ -133,18 +147,18 @@ class Watcher:
             self.next_review_check = now + 30
             codex_review.spawn(only_session=self.codex_only_session)
 
-    def _discover_sources(self, policy: WatchPolicy, now: float, *, immediate: bool = False):
+    def _refresh_source(self, policy: WatchPolicy, client: str, now: float,
+                        *, immediate: bool = False) -> SourceScope:
         w = policy.watch
         interval = float(w.get("rescan_sec") or 60)
-        for client in policy.enabled_clients():
-            ccfg = policy.client_config(client)
-            scope = policy.source(client)
-            if scope.database:
-                opencode_watch.poll(self.state, client, ccfg, w, now, self.enqueue)
-            elif immediate or client not in self.state.clients or now - self.last_rescan.get(client, 0) >= interval:
-                _, total = self._transcripts.scan(client, ccfg, w, now, scope)
-                self._cst(client)["files"] = total
-            yield client, scope
+        ccfg = policy.client_config(client)
+        scope = policy.source(client)
+        if scope.database:
+            opencode_watch.poll(self.state, client, ccfg, w, now, self.enqueue)
+        elif immediate or client not in self.state.clients or now - self.last_rescan.get(client, 0) >= interval:
+            _, total = self._transcripts.scan(client, ccfg, w, now, scope)
+            self._cst(client)["files"] = total
+        return scope
 
     # ---------------- 处理 ----------------
     def _llm_ok(self, cfg) -> bool:
@@ -215,7 +229,8 @@ class Watcher:
         self.replay_inbox()
         n = 0
         with jobs.run("watch", "立即归纳全部客户端") as j:
-            for c, scope in self._discover_sources(policy, now, immediate=True):
+            for c in policy.enabled_clients():
+                scope = self._refresh_source(policy, c, now, immediate=True)
                 if scope.database:
                     n += sum(self.process_db(key, force=True) for key in opencode_watch.tracked_keys(self.state, c, scope))
                     continue

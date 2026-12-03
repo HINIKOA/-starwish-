@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .. import config, core, stars
 from ..db import log_event
+from ..snapshot_guard import soul_guard
 
 _lock = threading.RLock()
 PACE_GAP = {"off": None, "calm": 30.0, "normal": 15.0, "chatty": 8.0}
@@ -42,6 +43,7 @@ def _path(sid: str) -> Path:
     return eye_dir() / f"{sid}.jsonl"
 
 
+@soul_guard()
 def _read(sid: str) -> tuple[dict, list[dict]]:
     p = _path(sid)
     if not p.exists():
@@ -55,6 +57,7 @@ def _read(sid: str) -> tuple[dict, list[dict]]:
     return meta, entries
 
 
+@soul_guard()
 def _append(sid: str, obj: dict) -> None:
     with _lock:
         p = _path(sid)
@@ -64,6 +67,7 @@ def _append(sid: str, obj: dict) -> None:
             f.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
 
+@soul_guard()
 def start(title: str = "", source: str = "screen", engine: str = "") -> dict:
     sid = uuid.uuid4().hex[:12]
     meta = {"kind": "_head", "id": sid, "title": (title or "").strip() or "一起看", "source": source,
@@ -78,6 +82,7 @@ def _patch(sid: str, **kw) -> None:
     _append(sid, {"kind": "_meta", "t": time.time(), "patch": kw})
 
 
+@soul_guard()
 def add(sid: str, kind: str, text: str, **extra) -> dict:
     if kind not in KINDS:
         raise ValueError(f"未知日记类型：{kind}")
@@ -108,6 +113,7 @@ def get(sid: str, with_entries: bool = True) -> dict:
     return d
 
 
+@soul_guard()
 def list_sessions(limit: int = 30) -> list[dict]:
     out = []
     with _lock:
@@ -119,6 +125,7 @@ def list_sessions(limit: int = 30) -> list[dict]:
     return out
 
 
+@soul_guard()
 def delete_diary(sid: str) -> bool:
     with _lock:
         meta, _ = _read(sid)
@@ -128,6 +135,7 @@ def delete_diary(sid: str) -> bool:
         return True
 
 
+@soul_guard()
 def clear_diaries() -> int:
     deleted = 0
     with _lock:
@@ -209,6 +217,7 @@ def check_budget(cfg: dict) -> None:
         raise BudgetError(f"今天的 token 预算已用完（{u['tokens']}/{e['daily_budget_tokens']}）")
 
 
+@soul_guard()
 def record_usage(tokens: int) -> dict:
     with _lock:
         st = config.load_state()
@@ -260,6 +269,7 @@ def _diary_text(meta: dict, entries: list[dict], max_chars: int = 5000) -> str:
     return s[-max_chars:]
 
 
+@soul_guard()
 def end(sid: str, make_star: bool = True, llm_summary: str | None = None, cast: str = "") -> dict:
     meta, entries = _read(sid)
     if meta.get("ended_at"):

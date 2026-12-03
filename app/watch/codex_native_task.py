@@ -35,6 +35,9 @@ class NativeTask:
         if not isinstance(cwd, str) or not cwd:
             return
         builder.meta["cwd"] = cwd
+        self._bind_cwd(builder, incoming, user_id, cwd)
+
+    def _bind_cwd(self, builder: Builder, incoming, user_id: str, cwd: str) -> None:
         if self.turn_id and incoming == self.turn_id:
             self.cwd = cwd
             if builder.cur and user_id == self.turn_id:

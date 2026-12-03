@@ -29,7 +29,7 @@ async function safe(fn) { try { return await fn(); } catch (e) { toast(e.message
 
 // ---------------- 状态 ----------------
 let ST = null;               // /api/eye/status
-let statusError = null, activeTab = "watch";
+let statusError = null, activeTab = location.hash === "#settings" ? "settings" : "watch";
 let S = null;                // 当前观看会话
 let media = null;            // MediaStream
 let starting = false, stopping = false;
@@ -511,31 +511,43 @@ const F = (k, label, type = "text", extra = "") => { const v = CFG()[k]; return 
     ? `autocomplete="new-password" placeholder="${CFG()[k + "_set"] ? "已设置（留空不修改）" : "未设置"}"`
     : `value="${esc(v ?? "")}"`} ${extra}></div>`; };
 const SEL = (k, label, opts) => `<div><label>${label}</label><select data-k="${k}">${opts.map(([v, t]) => `<option value="${v}" ${String(CFG()[k]) === v ? "selected" : ""}>${t}</option>`).join("")}</select></div>`;
+let savingVisionModel = false;
 function renderSettings() {
+  if (savingVisionModel) return;
   const E = ST.engines, pre = ST.preflight || {};
-  const choices = ST.vision_choices || [], selected = CFG().frame_model_ref || "";
-  const frameChoice = `<div><label for="eye-frame-choice">识图模型</label><select id="eye-frame-choice" data-k="frame_model_ref">
-    <option value="">使用默认 / 自定义配置</option>
-    ${selected && !choices.some((m) => m.ref === selected) ? `<option value="${esc(selected)}" selected disabled>候选已不可用，请重新选择</option>` : ""}
-    ${choices.map((m) => `<option value="${esc(m.ref)}" ${m.ref === selected ? "selected" : ""} ${m.ready ? "" : "disabled"}>${esc(m.model + " · " + m.provider + (m.ready ? "" : "（凭据不可用）"))}</option>`).join("")}
-    </select><div class="note">在「模型服务」添加识图候选；选用后沿用该服务商的设置。</div></div>`;
-  const card = (k) => { const e = E[k]; const key = `${e.engine}|${e.protocol}|${e.base_url}|${e.model}`; const p = pre[key];
-    return `<div class="eng ${ST.engine === k ? "on" : ""}"><div class="hhead"><b>${esc(e.title)}</b>${ST.engine === k ? '<span class="src">当前</span>' : ""}
-      <span class="acts"><button data-pre="${k}">能力预检</button></span></div>
-      <div class="note">${esc(e.protocol === "anthropic" ? "Anthropic 兼容" : "OpenAI 兼容")} · ${esc(e.base_url || "未填地址")} · ${esc(e.model || "未填模型")} · Key ${e.api_key_set ? "已填" : "未填"}</div>
-      <div class="note">${p ? (p.ok ? `<span class="ok">✔ 能看图</span>（回答「${esc(p.reply)}」，首字 ${p.first_ms} ms）` : `<span class="bad">✘ ${esc(p.reason)}</span>`) : "还没预检：发一张纯红小图问颜色，答得出才算真能看图。"}</div></div>`; };
-  $("#tab-settings").innerHTML = `<div class="engcards">${card("frame")}${card("qwen_omni")}</div>
-  <div class="form">
+  if (!E.frame.probe_key || !E.qwen_omni.probe_key) {
+    $("#tab-settings").innerHTML = '<div class="eye-tab-message">设置页面已更新。请重启星愿服务并刷新，再选择或检测识图模型。</div>';
+    return;
+  }
+  const choices = ST.vision_choices || [];
+  const probeText = (p) => {
+    if (!p) return "尚未检测。只会发送合成色块，可能产生少量模型用量。";
+    if (!p.ok) return p.reason;
+    const mode = p.fallback ? "视频未通过，已回退到多图" : {video: "视频可用", images: "逐帧多图可用", grid: "分镜图可用"}[p.transport];
+    return `${mode} · 首字 ${p.first_ms} ms`;
+  };
+  const card = (k, field, transport) => {
+    const e = E[k], selected = e.model_ref;
+    const p = pre[e.probe_key];
+    return `<div class="eng ${ST.engine === k ? "on" : ""}">
+      <div class="hhead"><b>${esc(e.title)}</b>${ST.engine === k ? '<span class="src">当前</span>' : ""}</div>
+      <div><label for="eye-${field}">识图模型</label><select id="eye-${field}" data-model-ref="${field}">
+        ${selected === "" ? `<option value="" selected>${esc(e.model || "旧配置")}（旧配置，未自动切换）</option>` : ""}
+        <option value="@default" ${selected === "@default" ? "selected" : ""}>跟随默认识图模型</option>
+        ${selected && selected !== "@default" && !choices.some((m) => m.ref === selected) ? `<option value="${esc(selected)}" selected disabled>候选已不可用，请重新选择</option>` : ""}
+        ${choices.map((m) => `<option value="${esc(m.ref)}" ${m.ref === selected ? "selected" : ""} ${m.ready ? "" : "disabled"}>${esc(m.model + " · " + m.provider + (m.ready ? "" : "（配置不可用）"))}</option>`).join("")}
+      </select></div>
+      ${transport}
+      <div class="hhead"><button type="button" data-pre="${k}">检测模型</button></div>
+      <div class="note ${p ? (p.ok ? "ok" : "bad") : ""}" role="status" id="probe-${k}">${esc(probeText(p))}</div></div>`;
+  };
+  $("#tab-settings").innerHTML = `<div class="form">
     <h4>引擎</h4><div class="row">${SEL("engine", "使用哪个引擎", [["frame", "通用帧模式"], ["qwen_omni", "兼容视频接口"]])}</div>
-    <h4>通用帧模式 <small class="note">可切换识图候选，也可沿用默认 / 自定义配置</small></h4>
-    <div class="row">${SEL("frame_protocol", "协议", [["openai", "OpenAI 兼容"], ["responses", "OpenAI Responses"], ["anthropic", "Anthropic 兼容"]])}${F("frame_base_url", "地址（如 https://api.openai.com/v1）")}
-      ${F("frame_api_key", "API Key", "password")}${frameChoice}${F("frame_model", "自定义模型 ID")}
-      ${SEL("frame_compose", "帧怎么送", [["grid", "拼成一张分镜图（省钱）"], ["multi", "每帧一张图"]])}</div>
-    <h4>兼容视频接口 <small class="note">预填千问地址，可改用其他兼容服务商</small></h4>
-    <div class="row">${SEL("qwen_protocol", "协议", [["openai", "OpenAI 兼容"], ["anthropic", "Anthropic 兼容"]])}${F("qwen_api_key", "API Key", "password")}${F("qwen_model", "模型")}
-      ${F("qwen_base_url_openai", "OpenAI 兼容 API 地址", "url")}${F("qwen_base_url_anthropic", "Anthropic 兼容 API 地址", "url")}
-      ${SEL("qwen_video_mode", "帧序列怎么送（OpenAI 协议）", [["video", "按视频送（不认就自动改多图）"], ["images", "每帧一张图"]])}
-      ${F("qwen_voice", "音色（直接出语音时）")}${F("qwen_audio_out", "让模型直接出语音（预留，未实测）", "checkbox")}</div>
+    <p class="note">地址、协议和密钥统一在 <a href="/#settings/providers">模型服务</a> 管理。识图模型选择会自动保存，其他选项仍需手动保存。</p>
+    <div class="engcards">
+      ${card("frame", "frame_model_ref", SEL("frame_compose", "帧怎么送", [["grid", "拼成一张分镜图"], ["multi", "逐帧多图"]]))}
+      ${card("qwen_omni", "qwen_model_ref", SEL("qwen_video_mode", "帧怎么送", [["video", "按视频送（兼容 Chat 接口）"], ["images", "逐帧多图"]]))}
+    </div>
     <h4>看与说</h4>
     <div class="row">${F("max_frames", "每次最多带几帧", "number", 'min="1" max="16"')}${F("frame_width", "单帧宽度（像素）", "number", 'min="160" max="1920"')}
       ${SEL("pace", "主动吐槽节奏", [["off", "不主动说话"], ["calm", "安静（30 秒）"], ["normal", "陪看（15 秒）"], ["chatty", "话痨（8 秒）"]])}
@@ -548,19 +560,51 @@ function renderSettings() {
     ${voiceSettingsHtml()}
     <div class="toolbar"><button id="saveEye" class="primary">保存设置</button></div>
   </div>`;
-  const choiceEl = $("#eye-frame-choice");
-  function showFrameInputs() {
-    for (const k of ["frame_protocol", "frame_base_url", "frame_api_key", "frame_model"]) {
-      $(`#tab-settings [data-k="${k}"]`).disabled = Boolean(choiceEl.value);
-    }
-  }
-  choiceEl.onchange = showFrameInputs;
-  showFrameInputs();
-  $$("[data-pre]").forEach((b) => b.onclick = () => safe(async () => {
-    b.disabled = true; b.textContent = "预检中…";
-    const r = await api("/api/eye/preflight", { method: "POST", body: { engine: b.dataset.pre } });
-    toast(r.ok ? `能看图：回答「${r.reply}」` : r.reason, !r.ok); await loadStatus(); renderSettings();
-  }));
+  $$("[data-pre]").forEach((b) => {
+    const engine = b.dataset.pre;
+    const model = $(engine === "frame" ? "#eye-frame_model_ref" : "#eye-qwen_model_ref");
+    const transport = $(`#tab-settings [data-k="${engine === "frame" ? "frame_compose" : "qwen_video_mode"}"]`);
+    const result = $(`#probe-${engine}`);
+    const show = (text, state = "") => { result.textContent = text; result.className = `note ${state}`; };
+    let revision = 0;
+    transport.onchange = () => { revision++; show("选项已变更，请重新检测。"); };
+    model.onchange = async () => {
+      const choice = model.value, previous = ST.engines[engine].model_ref;
+      const field = model.dataset.modelRef;
+      const controls = $$("#tab-settings [data-model-ref]");
+      const started = ++revision;
+      savingVisionModel = true;
+      controls.forEach((el) => { el.disabled = true; });
+      show("正在保存模型选择…");
+      try {
+        await api("/api/settings", { method: "PUT", keepalive: true, body: { eye: { [field]: choice } } });
+        CFG()[field] = choice;
+        ST.engines[engine].model_ref = choice;
+        await safe(() => loadStatus());
+        if (started === revision) show("模型选择已保存，可重新检测。", "ok");
+      } catch (e) {
+        model.value = previous;
+        if (started === revision) show(`模型选择未保存：${e.message}`, "bad");
+        toast(e.message, true);
+      } finally {
+        savingVisionModel = false;
+        controls.forEach((el) => { el.disabled = false; });
+      }
+    };
+    b.onclick = async () => {
+      const started = ++revision;
+      b.disabled = true;
+      show("检测中…");
+      try {
+        const mode = engine === "frame" ? "frame_compose" : "video_mode";
+        const r = await api("/api/eye/preflight", { method: "POST", body: { engine, model_ref: model.value, [mode]: transport.value } });
+        if (started === revision) show(probeText(r), r.ok ? "ok" : "bad");
+        if (r.key) (ST.preflight ||= {})[r.key] = r;
+      } catch (e) {
+        if (started === revision) show(e.message, "bad");
+      } finally { b.disabled = false; }
+    };
+  });
   $("#saveEye").onclick = () => safe(async () => {
     const patch = {};
     $$("#tab-settings [data-k]").forEach((el) => { const k = el.dataset.k;
@@ -576,10 +620,14 @@ function renderSettings() {
 }
 
 // ---------------- 绑定 ----------------
+function syncEyeTabs() {
+  $$(".ctabs button").forEach((x) => x.classList.toggle("on", x.dataset.tab === activeTab));
+  $$(".tab").forEach((t) => t.classList.toggle("hidden", t.id !== "tab-" + activeTab));
+}
+syncEyeTabs();
 $$(".ctabs button").forEach((b) => b.onclick = () => {
   activeTab = b.dataset.tab;
-  $$(".ctabs button").forEach((x) => x.classList.toggle("on", x === b));
-  $$(".tab").forEach((t) => t.classList.toggle("hidden", t.id !== "tab-" + b.dataset.tab));
+  syncEyeTabs();
   renderActiveTab();
 });
 $$("[data-src]").forEach((b) => b.onclick = () => startCapture(b.dataset.src));

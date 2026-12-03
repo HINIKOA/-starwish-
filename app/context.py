@@ -63,10 +63,12 @@ def main_complete(messages: list[dict], cfg: dict, tools: list | None = None, te
                   effort: str | None = None) -> dict:
     """调用主模型（默认对话模型，按服务商协议）。effort = 思考等级（见 upstream.EFFORTS）。返回 chat.completion 字典。测试里会被替换。"""
     from . import upstream
+    from .config import model_effort
     llm = cfg["llm"]
     body = {"model": llm["model"], "messages": messages, "temperature": temperature, "stream": False}
-    if upstream.norm_effort(effort) != "default":
-        body["reasoning_effort"] = upstream.norm_effort(effort)
+    level = upstream.norm_effort(effort) if effort is not None else model_effort(cfg, "chat")
+    if level != "default":
+        body["reasoning_effort"] = level
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"
@@ -105,7 +107,7 @@ def _plain_summary(msgs: list[dict], limit_chars: int = 3000) -> str:
 
 
 def compact_if_needed(msgs: list[dict], cfg: dict, role: str = "chat", where: str = "对话抽屉",
-                      summarize=None, extra_tokens: int = 0) -> tuple[list[dict], dict | None]:
+                      summarize=None, extra_tokens: int = 0, *, effort: str | None = None) -> tuple[list[dict], dict | None]:
     """累计上下文（历史 + 这次要加的 extra_tokens）达到阈值（默认 380,000）→ 把较早的历史压成一段摘要，
     保留摘要 + 最近几轮（约窗口的 15%）。记日志、在任务抽屉里显示。返回 (新历史, 压缩信息或 None)。"""
     th = compact_threshold(cfg, role)
@@ -131,7 +133,10 @@ def compact_if_needed(msgs: list[dict], cfg: dict, role: str = "chat", where: st
             text = summarize(COMPACT_PROMPT.replace("<<HISTORY>>", hist))
             by_llm = True
         elif main_ready(cfg):
-            data = main_complete([{"role": "user", "content": COMPACT_PROMPT.replace("<<HISTORY>>", hist)}], cfg)
+            from .config import model_effort
+            level = model_effort(cfg, role) if effort is None else effort
+            data = main_complete([{"role": "user", "content": COMPACT_PROMPT.replace("<<HISTORY>>", hist)}],
+                                 cfg, effort=level)
             text = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
             by_llm = bool(text.strip())
     except Exception as e:  # noqa: BLE001  —— 模型压缩失败就朴素截取

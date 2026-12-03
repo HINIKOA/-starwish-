@@ -207,7 +207,17 @@ async def chat_completions(request: Request):
         body, rec = await run_in_threadpool(inject, body, cfg, core_note)
     base, _ = _upstream(cfg)
     proto = _proto(cfg)
+    effort = config.model_effort(cfg, "chat")
+    injected_effort = (effort != "default" and body.get("model") == cfg["llm"].get("model")
+                       and "reasoning_effort" not in body and "reasoning" not in body)
+    if injected_effort:
+        body = {**body, "reasoning_effort": effort}
     url, headers, payload = upstream.build(proto, base, cfg["llm"].get("api_key", ""), body)
+
+    def without_effort():
+        return upstream.build(proto, base, cfg["llm"].get("api_key", ""),
+                              {k: v for k, v in body.items() if k != "reasoning_effort"},
+                              session_id=headers.get("x-opencode-session"))
     timeout = httpx.Timeout(float(cfg["llm"].get("timeout", 120)), connect=15)
     extra = {"x-starwish-recalled": ",".join(str(i["id"]) for i in rec.get("items", [])),
              "x-starwish-recall-tokens": str(rec.get("used_tokens", 0)),
@@ -217,6 +227,13 @@ async def chat_completions(request: Request):
         client = httpx.AsyncClient(timeout=timeout)
         req = client.build_request("POST", url, json=payload, headers=headers)
         r = await client.send(req, stream=True)
+        if injected_effort and r.status_code in (400, 422):
+            await r.aread()
+            if upstream.effort_rejected(r.status_code, r.text):
+                await r.aclose()
+                retry_url, retry_headers, retry_payload = without_effort()
+                req = client.build_request("POST", retry_url, json=retry_payload, headers=retry_headers)
+                r = await client.send(req, stream=True)
         if r.status_code != 200:
             data = await r.aread()
             await r.aclose()
@@ -259,6 +276,9 @@ async def chat_completions(request: Request):
 
     async with httpx.AsyncClient(timeout=timeout) as client:
         r = await client.post(url, json=payload, headers=headers)
+        if injected_effort and upstream.effort_rejected(r.status_code, r.text):
+            retry_url, retry_headers, retry_payload = without_effort()
+            r = await client.post(retry_url, json=retry_payload, headers=retry_headers)
     if r.status_code != 200:
         return _err(proto, r.status_code, r.content, r.headers.get("content-type", "application/json"))
     data = upstream.parse(proto, r.json(), body.get("model", ""))

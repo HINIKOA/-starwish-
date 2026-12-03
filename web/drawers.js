@@ -29,13 +29,14 @@ function buildChat() {
   const d = document.createElement("div");
   d.id = "chatDrawer";
   d.className = "fdrawer";
-  d.innerHTML = `<div class="fd-head" id="chatHead"><span class="fd-dot" aria-hidden="true"></span><b>星愿助手</b>
+  d.innerHTML = `<button type="button" id="chatDock" class="fd-dock" aria-expanded="false" aria-controls="chatHead chatBody"><span class="fd-dot" aria-hidden="true"></span>星愿助手<span aria-hidden="true">⌄</span></button>
+    <div class="fd-head" id="chatHead"><span class="fd-dot" aria-hidden="true"></span><b>星愿助手</b>
       <span class="fd-ctx" id="chatCtx" title="上下文用量 / 自动压缩阈值"></span>
-      <button class="fd-btn" id="chatClear" title="清空对话历史" disabled>清空</button><button class="fd-btn" id="chatMin" title="收起 / 展开">—</button>
+      <button class="fd-btn" id="chatClear" title="清空对话历史" disabled>清空</button><button type="button" class="fd-btn" id="chatMin" title="向上收起" aria-label="向上收起星愿助手" aria-expanded="true" aria-controls="chatBody">⌃</button>
       <div class="fd-meta"><div class="fd-model"><span>模型</span><select id="chatModel" aria-label="切换对话模型" disabled><option>读取中…</option></select></div>
         <select class="fd-sel" id="chatEffort" aria-label="思考等级" disabled><option>思考：读取中…</option></select></div>
     </div>
-    <div class="fd-body"><div class="chat-log" id="chatLog"></div>
+    <div class="fd-body" id="chatBody"><div class="chat-log" id="chatLog"></div>
       <form class="chat-form" id="chatForm"><textarea id="chatIn" rows="2" placeholder="让 AI 管理星愿，如「把足球的星归到体育」「整理星系」（Enter 发送）" disabled></textarea>
       <button class="primary" id="chatSend" disabled>发送</button></form></div>
     <div class="fd-resize" id="chatResize" title="拖动调整大小"></div>`;
@@ -52,14 +53,22 @@ function buildChat() {
   chromeObserver.observe($("#timeline"));
   drag(d, $("#chatHead"));
   resize(d, $("#chatResize"));
-  $("#chatMin").onclick = () => { const p = pos(); p.collapsed = !p.collapsed; savePos(p); placeChat(); };
+  const collapseChat = (collapsed) => {
+    savePos({ ...pos(), collapsed });
+    placeChat();
+    $(collapsed ? "#chatDock" : "#chatMin").focus({ preventScroll: true });
+  };
+  $("#chatMin").onclick = () => collapseChat(true);
+  $("#chatDock").onclick = () => collapseChat(false);
   $("#chatClear").onclick = () => confirm("清空和星愿助手的对话历史？") && C.safe(async () => { await agentApi("/api/agent/history", { method: "DELETE" }); await loadHistory(); });
   $("#chatEffort").onchange = async (e) => {
     const select = e.target, effort = select.value;
     select.disabled = true;
     await C.safe(async () => {
-      const r = await C.api("/api/settings", { method: "PUT", body: { llm: { agent_effort: effort } } });
-      chatStatus.effort = r.llm.agent_effort;
+      const ref = chatModelRef || chatStatus.default_model_ref;
+      const patch = ref ? { model_efforts: { chat: { [ref]: effort } } } : { llm: { agent_effort: effort } };
+      await C.api("/api/settings", { method: "PUT", body: patch });
+      await refreshChatStatus();
       C.toast?.("已保存思考等级");
     });
     if (chatStatus) ctxLine(chatStatus);
@@ -75,7 +84,16 @@ function placeChat() {
   let p = pos();
   if (p.side !== side) { p = { side, collapsed: p.collapsed }; savePos(p); }   // 换了默认位置：回到那一侧
   const margin = 8;
-  let top = Math.ceil($("#mapChrome").getBoundingClientRect().bottom) + 6;
+  const chrome = $("#mapChrome").getBoundingClientRect();
+  let top = Math.ceil(chrome.bottom) + 6;
+  d.classList.toggle("collapsed", !!p.collapsed);
+  if (p.collapsed) {
+    Object.assign(d.style, { left: `${Math.max(margin, Math.round(chrome.left + 16))}px`, width: "", height: "" });
+    const dockTop = Math.max(margin, Math.min(innerHeight - d.offsetHeight - margin, top));
+    d.style.setProperty("--chat-floor", `${dockTop}px`);
+    d.style.setProperty("--chat-top", `${dockTop}px`);
+    return;
+  }
   let bottom = Math.floor($("#timeline").getBoundingClientRect().top) - 4;
   // Very short windows may need to overlap the map controls to keep the composer reachable.
   if (bottom - top < 180) { top = margin; bottom = innerHeight - margin; }
@@ -85,13 +103,10 @@ function placeChat() {
   const h = Math.min(maxH, Math.max(240, p.h || 460));
   const x = p.x ?? (side === "left" ? 16 : innerWidth - w - 16);
   const y = p.y ?? innerHeight - h - 70;
-  d.classList.toggle("collapsed", !!p.collapsed);
   d.style.setProperty("--chat-floor", `${top}px`);
   Object.assign(d.style, { left: `${Math.max(margin, Math.min(innerWidth - w - margin, x))}px`,
-    width: `${w}px`, height: p.collapsed ? "auto" : `${h}px` });
-  const visibleH = p.collapsed ? d.offsetHeight : h;
-  d.style.setProperty("--chat-top", `${Math.max(top, Math.min(bottom - visibleH, y))}px`);
-  $("#chatMin").textContent = p.collapsed ? "▢" : "—";
+    width: `${w}px`, height: `${h}px` });
+  d.style.setProperty("--chat-top", `${Math.max(top, Math.min(bottom - h, y))}px`);
 }
 function drag(el, handle) {
   let sx, sy, ox, oy, on = false;
@@ -208,9 +223,10 @@ function ctxLine(r) {
   $("#chatSend").disabled = !r.authorized || sending;
   const s = $("#chatEffort");
   if (r.efforts && s) {
-    s.innerHTML = r.efforts.map(([k, t]) => `<option value="${C.esc(k)}" ${k === r.effort ? "selected" : ""}>思考：${C.esc(t.replace(/（.*）/, ""))}</option>`).join("");
-    s.disabled = false;
-    s.title = "思考等级：" + (r.efforts.find(([k]) => k === r.effort) || [, ""])[1] + "。也可以发「/思考 高」切换";
+    const effort = active?.effort || r.effort;
+    s.innerHTML = r.efforts.map(([k, t]) => `<option value="${C.esc(k)}" ${k === effort ? "selected" : ""}>思考：${C.esc(t.replace(/（.*）/, ""))}</option>`).join("");
+    s.disabled = !r.authorized;
+    s.title = "思考等级：" + (r.efforts.find(([k]) => k === effort) || [, ""])[1] + "。也可以发「/思考 高」切换";
   }
 }
 async function send() {

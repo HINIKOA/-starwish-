@@ -6,7 +6,7 @@
 <link rel="icon" href="/static/favicon.ico"><link rel="apple-touch-icon" href="/static/icons/icon-180.png"><link rel="manifest" href="/static/manifest.json">
 <title>星愿记忆 · 记忆星图</title>
 <script src="/static/theme.js"></script>
-<link rel="stylesheet" href="/static/style.css?v=chat-fit-1">
+<link rel="stylesheet" href="/static/style.css?v=chat-dock-1">
 <link rel="stylesheet" href="/static/appearance.css?v=3">
 </head>
 <body>
@@ -46,8 +46,9 @@
 <section id="mcpStatusDrawer" class="hidden" aria-labelledby="mcpStatusTitle">
   <div class="mcp-drawer-head"><strong id="mcpStatusTitle">MCP 连接</strong><button type="button" id="mcpStatusClose" aria-label="收起连接窗口">×</button></div>
   <div id="mcpStatusSummary" role="status">正在检查…</div>
+  <div id="mcpWatchSummary" role="status">正在检查对话监控…</div>
   <ul id="mcpSessions"></ul>
-  <div class="mcp-drawer-foot"><small>同名客户端只显示一行；MCP 接入不等于对话监控。</small><button type="button" id="mcpStatusSetup">接入设置</button></div>
+  <div class="mcp-drawer-foot"><small>监控读本机日志，MCP 让客户端查询或使用记忆。两者独立。</small><button type="button" id="mcpStatusSetup">MCP 接入设置</button></div>
 </section>
 </header>
 
@@ -55,7 +56,7 @@
   <span class="tl-label">时间线</span>
   <input id="tlSlider" type="range" min="0" max="1000" value="1000">
   <span id="tlText">全部</span>
-  <button id="resetView" title="重置视角">⟲ 视角</button>
+  <button id="resetView" title="重置视角；左键拖动旋转，中键拖动平移，滚轮缩放">⟲ 视角</button>
   <label class="tl-check"><input type="checkbox" id="autoRotate" autocomplete="off"> 自动环绕</label>
 </footer>
 
@@ -72,7 +73,7 @@
   <p>其他功能（核心记忆、提案、导入、备份、设置）都可以正常使用。</p>
 </div>
 
-<link rel="modulepreload" href="/static/drawers.js?v=chat-fit-1">
-<script type="module" src="/static/app.js?v=embed-status-3"></script>
+<link rel="modulepreload" href="/static/drawers.js?v=chat-dock-1">
+<script type="module" src="/static/app.js?v=chat-dock-1"></script>
 </body>
 </html>

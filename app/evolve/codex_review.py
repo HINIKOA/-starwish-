@@ -42,12 +42,12 @@ def _finish_if_revoked(batch: store.ReviewBatch) -> bool:
     return True
 
 
-def _retry_model(batch: store.ReviewBatch, exc: Exception) -> dict | None:
+def _retry_model(batch: store.ReviewBatch, exc: model.ModelFailure) -> dict | None:
     if _finish_if_revoked(batch) or not _can_publish(batch.scope, batch.token, "model"):
         return None
     if not _mark(batch.scope, batch.token, "model", "retry", delay=60, require_live=True):
         return None
-    log_event("codex_review_retry", error=type(exc).__name__)
+    log_event("codex_review_retry", error=str(exc))
     return {"ok": False, "retry": True}
 
 
@@ -73,7 +73,7 @@ def _run_batch(batch: store.ReviewBatch, limit: int, cfg: dict) -> dict | None:
     workspace, session = batch.scope
     try:
         reviewed = model.review(workspace, batch.samples, limit, cfg, permit=permit)
-    except Exception as exc:
+    except model.ModelFailure as exc:
         return _retry_model(batch, exc)
     if _finish_if_revoked(batch) or reviewed is None:
         return None

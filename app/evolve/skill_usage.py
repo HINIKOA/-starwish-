@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .. import config
+from ..snapshot_guard import soul_guard
 from .skill_storage import atomic_write, file_lock
 
 _ACTIVITY = {"views", "injections", "good", "bad"}
@@ -25,12 +26,13 @@ class UsageStore:
         except (OSError, ValueError):
             return {}
 
+    @soul_guard()
     def read(self) -> dict:
         return self._read(self.path())
 
     @contextmanager
     def _update(self, name: str):
-        with self.lock:
+        with soul_guard(), self.lock:
             path = self.path()
             with file_lock(path.with_suffix(".lock")):
                 usage = self._read(path)

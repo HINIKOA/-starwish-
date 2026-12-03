@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import sqlite3
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -15,6 +17,7 @@ from .transcript_file import matches_session
 
 CHUNK_BYTES = 512 * 1024
 READER_LIMIT = 32
+log = logging.getLogger("starwish.watch")
 
 
 class CodexReviewQueue:
@@ -67,28 +70,29 @@ class CodexReviewQueue:
         return reader, data, info, target
 
     def _consume(self, key: str, review: dict, cfg: dict, target: int | None, only_session: str | None):
-        reader, data, info, target = self._read(key, review, target)
+        candidate = review.copy()
+        reader, data, info, target = self._read(key, candidate, target)
         turns, safe = reader.feed(data)
         if not matches_session(only_session, reader.decoder.meta, turns):
             # Retry only after the source changes; never commit the conflicting offset.
             review.update(s=info.st_size, m=info.st_mtime)
             review.pop("retry", None)
             return False, None, None
-        schedule = self._ingest(turns, review, cfg)
+        schedule = self._ingest(turns, cfg)
+        review["file_id"] = candidate["file_id"]
         review.update(o=safe, s=reader.offset, m=info.st_mtime)
         review.pop("retry", None)
         continuation = target if data and reader.offset < info.st_size else None
         return schedule, reader, continuation
 
     @staticmethod
-    def _ingest(turns, review: dict, cfg: dict) -> bool:
+    def _ingest(turns, cfg: dict) -> bool:
         interval = int((cfg.get("evolve") or {}).get("nudge_interval", 10))
         schedule = False
         for turn in turns:
             if turn.native_turn_id:
                 count = codex_review.ingest(turn, cfg)
                 schedule |= interval > 0 and count >= interval
-            review["o"] = turn.end
         return schedule
 
     def _resume(self, key: str, offset: int, target: int, enqueue) -> None:
@@ -124,8 +128,11 @@ class CodexReviewQueue:
     def _consume_or_defer(self, key, review, cfg, target, only_session):
         try:
             return self._consume(key, review, cfg, target, only_session)
-        except Exception as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             self.readers.pop(key, None)
             review["retry"] = time.time() + 60
-            log_event("codex_review_ingest_error", error=type(exc).__name__)
+            try:
+                log_event("codex_review_ingest_error", error=type(exc).__name__)
+            except OSError:
+                log.warning("Could not save Codex review ingestion error")
             return False, None, None

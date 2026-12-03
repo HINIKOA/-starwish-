@@ -46,7 +46,7 @@ fetch = _runtime.fetch
 copy_runtime = _runtime.copy_runtime
 APP_NAME = "星愿记忆"
 VOICE_SHA256 = {
-    "campplus_zh_en_advanced.onnx": "aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2",
+    "campplus_zh_en_advanced.onnx": "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
     "pyannote_segmentation_3_0_int8.onnx": "d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d",
 }
 

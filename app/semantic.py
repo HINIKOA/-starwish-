@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -17,12 +18,14 @@ import httpx
 
 from . import config
 from .embed import models as emodels
+from .semantic_matrix import MatrixCache
 
 log = logging.getLogger("starwish.semantic")
 
 _engines: dict[str, object] = {}
 _lock = threading.RLock()
 _fail: dict[str, str] = {}          # 模型键 → 加载失败原因（重置后再试）
+_matrix_cache = MatrixCache()
 _bf_thread: threading.Thread | None = None
 _bf_state: dict = {}
 _api_hook = None                    # 测试用：替换 API 调用
@@ -44,6 +47,7 @@ def reset() -> None:
     with _lock:
         _engines.clear()
         _fail.clear()
+    _matrix_cache.clear()
 
 
 def ecfg_of(cfg: dict) -> dict:
@@ -226,16 +230,34 @@ def forget(conn, star_id: int) -> None:
     conn.execute("DELETE FROM embeddings WHERE star_id=?", (star_id,))
 
 
-def search(conn, query: str, cfg: dict, limit: int = 100) -> dict[int, float]:
+def search(conn, query: str, cfg: dict, limit: int = 100, *, scope_ids: set[int] | None = None,
+           local_only: bool = False, cache_matrix: bool = False) -> dict[int, float]:
     """返回 {star_id: 原始余弦相似度}（已按门槛过滤）。"""
     act = active(cfg)
-    if not act or not query.strip():
+    if limit <= 0 or not act or (local_only and act[0] not in ("small", "m3")) or not query.strip() \
+            or (scope_ids is not None and not scope_ids):
         return {}
+    if cache_matrix and scope_ids is None and act[0] in ("small", "m3"):
+        try:
+            vector = embed([query], cfg, act)
+        except Exception as ex:  # noqa: BLE001
+            log.warning("查询向量失败：%s", ex)
+            return {}
+        if not vector:
+            return {}
+        ranked = _matrix_cache.nearest(conn, act[1], vector[0], limit)
+        if not ranked:
+            return {}
+        floor = max(min_sim(cfg, act[0]), ranked[0][1] - 0.12)
+        return {sid: score for sid, score in ranked if score >= floor}
     import numpy as np
 
+    scope_sql = " AND s.id IN (SELECT value FROM json_each(?))" if scope_ids is not None else ""
+    scope_params = (json.dumps(sorted(scope_ids)),) if scope_ids is not None else ()
     rows = conn.execute(
         "SELECT e.star_id, e.vec FROM embeddings e JOIN stars s ON s.id=e.star_id"
-        " WHERE s.deleted_at IS NULL AND s.fused_into IS NULL AND e.model=?", (act[1],)).fetchall()
+        " WHERE s.deleted_at IS NULL AND s.fused_into IS NULL AND e.model=?" + scope_sql,
+        (act[1], *scope_params)).fetchall()
     if not rows:
         return {}
     try:

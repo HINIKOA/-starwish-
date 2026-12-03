@@ -9,6 +9,10 @@ from . import skills
 from .codex_skill_document import SCOPE_FIELD, ScopedSkill
 
 
+class InvalidReviewOutput(ValueError):
+    pass
+
+
 def scope_mark(workspace: str) -> str:
     return hashlib.sha256(os.fsencode(workspace)).hexdigest()
 
@@ -67,7 +71,7 @@ def _validated_candidates(offers: list, existing: dict, marker: str):
 
 def operations(data, existing: dict, marker: str, limit: int) -> list[dict]:
     if not isinstance(data, dict) or not isinstance(data.get("skills"), list):
-        raise ValueError("Invalid scoped review output")
+        raise InvalidReviewOutput("Invalid scoped review output")
     return list(islice(_validated_candidates(data["skills"][:20], existing, marker), max(0, limit)))
 
 

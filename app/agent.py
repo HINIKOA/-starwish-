@@ -18,6 +18,7 @@ from . import config, context, core, graphflow, graphflow_context, graphflow_dia
 from . import graphflow_skill_feedback
 from . import graphflow_episodes, graphflow_legacy_tasks
 from . import graphflow_insights
+from .snapshot_guard import soul_guard
 
 SYSTEM = """你是「星愿记忆」的管家 AI，主人在面板里的对话抽屉指挥你管理记忆库。
 - 用提供的工具完成操作，不要假装做了；做完用一两句中文说明结果（带上星的编号）。
@@ -195,6 +196,7 @@ def _read_history(path: Path) -> list[dict]:
         return []
 
 
+@soul_guard()
 def _load_history(path: Path) -> list[dict]:
     if path.name != _MEMORY_HISTORY or path.exists():
         return _read_history(path)
@@ -216,6 +218,7 @@ def load_history() -> list[dict]:
     return _load_history(history_path())
 
 
+@soul_guard()
 def _save_history(p: Path, h: list[dict]) -> None:
     with _hl:
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -228,6 +231,7 @@ def clear_history() -> None:
     _save_history(history_path(), [])
 
 
+@soul_guard()
 def reset_history() -> None:
     directory = config.soul_path("agent")
     with _hl:
@@ -375,8 +379,24 @@ def run_tool(name: str, a: dict) -> dict:
         except graphflow.GraphFlowError as exc:
             return {"error": str(exc)}
     if name == "search_memory":
-        res = stars.search(str(a.get("query") or ""))[: max(1, min(20, int(a.get("limit") or 8)))]
-        return {"results": [{"id": r["id"], "summary": r.get("summary"), "tags": r.get("tags"), "relevance": r.get("relevance")} for r in res]}
+        query = str(a.get("query") or "").strip()
+        if not query:
+            return {"results": []}
+        limit = max(1, min(20, int(a.get("limit") or 8)))
+        recalled = stars.recall(query, bump=False, max_items=limit)
+        budget = recalled["budget_tokens"]
+        out = {"results": []}
+        for item in recalled["items"]:
+            result = {"id": item["id"], "summary": item["summary"], "tags": item["tags"],
+                      "relevance": item["score"], "provenance": item["provenance"]}
+            candidate = {"results": [*out["results"], result]}
+            if context.estimate_tokens(json.dumps(candidate, ensure_ascii=False)) <= budget:
+                out = candidate
+        if not out["results"] and recalled.get("reason") == "competing_work_titles":
+            clarification = {**out, "notice": recalled["text"]}
+            if context.estimate_tokens(json.dumps(clarification, ensure_ascii=False)) <= budget:
+                return clarification
+        return out
     if name == "add_star":
         s = stars.add_star(str(a.get("content") or ""), "", a.get("tags") or [], int(a.get("importance") or 3),
                            source="agent", actor="owner", major=a.get("major"), minor=a.get("minor"))
@@ -443,7 +463,7 @@ EFFORT_WORDS = {"默认": "default", "自动": "default", "关闭": "none", "关
 EFFORT_WORDS_HELP = ["默认", "关闭", "最少", "低", "中", "高", "超高", "最高"]
 
 
-def offline(text: str, *, history_file: Path | None = None) -> dict | None:
+def offline(text: str, *, history_file: Path | None = None, model_ref: str | None = None) -> dict | None:
     t = text.strip()
     if t in ("/清空", "/clear"):
         _save_history(history_file if history_file is not None else history_path(), [])
@@ -457,12 +477,14 @@ def offline(text: str, *, history_file: Path | None = None) -> dict | None:
         from . import upstream
         parts = t.split(None, 1)
         if len(parts) == 1:
-            cur = upstream.norm_effort(config.load_config()["llm"].get("agent_effort"))
+            cur = config.model_effort(config.load_config(), "chat", model_ref)
             return {"ok": True, "reply": f"当前思考等级：{upstream.EFFORT_LABELS[cur]}。可选：" + " / ".join(EFFORT_WORDS_HELP), "actions": []}
         v = EFFORT_WORDS.get(parts[1].strip().lower(), parts[1].strip().lower())
         if v not in upstream.EFFORTS:
             return {"ok": False, "reply": "没有这个档位。可选：" + " / ".join(EFFORT_WORDS_HELP), "actions": []}
-        config.update_config({"llm": {"agent_effort": v}})
+        cfg = config.load_config()
+        ref = model_ref or (cfg.get("defaults") or {}).get("chat")
+        config.update_config({"model_efforts": {"chat": {ref: v}}} if ref else {"llm": {"agent_effort": v}})
         return {"ok": True, "reply": f"思考等级已设为：{upstream.EFFORT_LABELS[v]}。", "actions": [{"tool": "set_effort", "args": {"effort": v}}]}
     if t in ("/归纳", "/digest"):
         run_tool("run_digest", {})
@@ -472,13 +494,13 @@ def offline(text: str, *, history_file: Path | None = None) -> dict | None:
         return {"ok": True, "reply": "已开始整理星系。", "actions": [{"tool": "organize_stars"}]}
     if t.startswith("/搜索") or t.startswith("/search"):
         q = t.split(None, 1)[1] if len(t.split(None, 1)) > 1 else ""
-        r = run_tool("search_memory", {"query": q})["results"]
-        lines = [f"#{x['id']} {x['summary']}" for x in r] or ["没有找到。"]
+        r = run_tool("search_memory", {"query": q})
+        lines = [f"#{x['id']} {x['summary']}" for x in r["results"]] or [r.get("notice") or "没有找到。"]
         return {"ok": True, "reply": "\n".join(lines), "actions": [{"tool": "search_memory"}]}
     return None
 
 
-def chat(text: str, cfg: dict | None = None, max_rounds: int = 6) -> dict:
+def chat(text: str, cfg: dict | None = None, max_rounds: int = 6, *, model_ref: str | None = None) -> dict:
     cfg = cfg or config.load_config()
     text = (text or "").strip()
     if not text:
@@ -491,7 +513,7 @@ def chat(text: str, cfg: dict | None = None, max_rounds: int = 6) -> dict:
             raise RuntimeError("项目授权已变化，请重新发起对话。")
 
     hist = _load_history(path)
-    off = offline(text, history_file=path)
+    off = offline(text, history_file=path, model_ref=model_ref)
     ready = context.main_ready(cfg)
     if off is not None or not ready:
         out = off or {"ok": False, "reply": "还没有配置默认对话模型（设置 → 默认模型）。" + HELP, "actions": []}
@@ -504,15 +526,15 @@ def chat(text: str, cfg: dict | None = None, max_rounds: int = 6) -> dict:
         sys_msg = {"role": "system", "content": SYSTEM.replace("<<CORE>>", core.core_text() or "（空）")}
         user = {"role": "user", "content": text}
         require_scope()
+        effort = config.model_effort(cfg, "chat", model_ref)
         hist, info = context.compact_if_needed(hist, cfg, "chat", "对话抽屉",
-                                               extra_tokens=context.msg_tokens(sys_msg) + context.msg_tokens(user))
+                                               extra_tokens=context.msg_tokens(sys_msg) + context.msg_tokens(user),
+                                               effort=effort)
         use = context.trim_history([{"role": m["role"], "content": m["content"]} for m in hist],
                                    context.budget(cfg, "chat") - context.msg_tokens(sys_msg))
         msgs = [sys_msg] + use + [user]
         actions = []
         reply = ""
-        from . import upstream
-        effort = upstream.norm_effort(cfg["llm"].get("agent_effort"))
         effort_note = ""
         for _ in range(max_rounds):
             require_scope()

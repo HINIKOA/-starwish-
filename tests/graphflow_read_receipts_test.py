@@ -1,10 +1,14 @@
 """Source budget and receipt protocol regressions."""
 import json
+import sys
 import unittest
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import graphflow, graphflow_read_receipts as receipts, graphflow_workspaces
 from app.db import estimate_tokens

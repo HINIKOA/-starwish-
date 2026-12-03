@@ -13,6 +13,7 @@ from itertools import islice
 
 from . import archive, config, context, core, stars
 from .db import get_conn, log_event
+from .snapshot_guard import soul_guard
 
 _run_lock = threading.Lock()
 
@@ -62,6 +63,9 @@ def chat(messages: list[dict], cfg: dict | None = None, model: str | None = None
     proto = (cfg["llm"].get("maint_protocol") or cfg["llm"].get("protocol")) if other else cfg["llm"].get("protocol")
     body = {"model": model or cfg["llm"].get("maintenance_model") or cfg["llm"]["model"],
             "messages": messages, "temperature": temperature, "stream": False}
+    effort = config.model_effort(cfg, "maintain")
+    if not model and effort != "default":
+        body["reasoning_effort"] = effort
     data = upstream.complete(proto or "openai", base, key, body, timeout=float(cfg["llm"].get("timeout", 120)))
     return upstream.reply_text(data)
 
@@ -108,6 +112,7 @@ def _chunks(lines, start: int, max_chars: int = 6000, *, imported_session: str =
         yield index + 1 - len(raw), index + 1, raw, messages, scope
 
 
+@soul_guard()
 def pending_work() -> dict:
     legacy = config.load_state().get("consolidated", {})
     with get_conn() as conn:
@@ -156,6 +161,7 @@ def _record_chunk(ref, messages, scope, extracted, proposals) -> tuple[int, int,
     return added, merged, proposed
 
 
+@soul_guard()
 def consolidate(max_chunks: int = 20) -> dict:
     """整理新的归档对话。返回统计结果。"""
     cfg = config.load_config()

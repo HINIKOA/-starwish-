@@ -15,7 +15,7 @@ def main():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from app import config, graphflow, graphflow_routes
-    from mcp_server import graphflow_context, graphflow_read
+    from mcp_server import graphflow_context, graphflow_index, graphflow_read
 
     origin = "http://127.0.0.1:17860"
     app = FastAPI()
@@ -26,13 +26,19 @@ def main():
         for root in roots:
             root.mkdir()
             subprocess.run(["git", "init", "-q", "--template="], cwd=root, check=True)
-        with patch.object(config, "SOUL_DIR", base / "soul"), patch.object(graphflow, "read") as reader:
+        with (patch.object(config, "SOUL_DIR", base / "soul"), patch.object(graphflow, "read") as reader,
+              patch.object(graphflow, "_engine", wraps=graphflow._engine) as engine):
             reader.side_effect = lambda *a, **kw: {"text": graphflow.checked_workspace().name}
             client = TestClient(app, base_url=origin, client=("127.0.0.1", 50000))
+            assert json.loads(graphflow_index())["code_status"] == "workspace_not_configured"
+            with patch.dict(os.environ, {"STARWISH_GRAPHFLOW_WORKSPACE": "relative"}):
+                assert json.loads(graphflow_index())["code_status"] == "workspace_config_invalid"
             for root in [*roots, roots[0]]:
                 pending = json.loads(graphflow_context("sample", rootDir=str(root)))
                 assert pending["code_status"] == "workspace_authorization_required"
+                assert json.loads(graphflow_index(rootDir=str(root))) == pending
             assert not reader.called
+            engine.assert_not_called()
             workspaces = client.get("/api/graphflow/workspaces").json()["workspaces"]
             ids = [item["id"] for item in workspaces]
             assert len(ids) == 2 and not any(item["approved"] for item in workspaces)
@@ -43,6 +49,18 @@ def main():
             path = "/api/graphflow/read"
             assert client.post(path, params={"workspace_id": ids[0]}, json={"query": "sample"}).status_code == 403
             assert client.post(decision, json=body, headers={"Origin": origin}).status_code == 200
+            with patch.object(graphflow, "reindex", side_effect=lambda mode, file: {
+                "workspace": graphflow.checked_workspace().name, "mode": mode, "file": file,
+            }):
+                indexed = json.loads(graphflow_index(filePath="sample.py", rootDir=str(roots[0])))
+                assert indexed == {"workspace": "repo-a", "mode": "incremental", "file": "sample.py"}
+                assert json.loads(graphflow_index(rootDir=str(roots[1])))["workspace"] == "repo-b"
+            with patch.object(graphflow, "engine_prefix", return_value=base / "missing-engine"):
+                unavailable = json.loads(graphflow_index(rootDir=str(roots[0])))
+                assert not unavailable["ok"] and unavailable["code_status"] == "graphflow_engine_unavailable"
+            with patch.object(graphflow, "reindex", side_effect=graphflow.GraphFlowError("索引超时", 504)):
+                assert json.loads(graphflow_index(rootDir=str(roots[0])))["code_status"] == "graphflow_index_timeout"
+            assert json.loads(graphflow_index(filePath="../outside.py", rootDir=str(roots[0])))["code_status"] == "invalid_index_request"
             for root, workspace_id in zip(roots, ids):
                 assert json.loads(graphflow_read(query="sample", rootDir=str(root)))["text"] == root.name
                 panel = client.post(path, params={"workspace_id": workspace_id}, json={"query": "sample"})
@@ -57,6 +75,7 @@ def main():
             assert client.post(decision, json={"ids": [ids[0]], "approve": False}, headers={"Origin": origin}).status_code == 200
             assert client.post(path, params={"workspace_id": ids[0]}, json={"query": "sample"}).status_code == 403
             assert json.loads(graphflow_read(query="sample", rootDir=str(roots[0])))["code_status"] == "workspace_authorization_required"
+            assert json.loads(graphflow_index(rootDir=str(roots[0])))["code_status"] == "workspace_authorization_required"
 
             policy = "/api/graphflow/workspaces/policy"
             assert not client.get("/api/graphflow/workspaces").json()["auto_authorize"]

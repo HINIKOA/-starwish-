@@ -9,8 +9,12 @@ import copy
 import json
 import os
 import sys
+import tempfile
 import threading
 from pathlib import Path
+
+from .durable_files import durable_replace
+from .file_mutex import file_mutex
 
 if getattr(sys, "frozen", False):  # PyInstaller 打包后
     APP_DIR = Path(sys.executable).resolve().parent
@@ -65,6 +69,7 @@ DEFAULT_CONFIG = {
         "brightness_weight": 0.5,
         "recall_budget_default": 600,
         "semantic": True,           # 语义检索总开关（向量模型在 embed 段里选）
+        "retrieval_policy": "hybrid",  # 基准验收前保留旧策略；可对照 adaptive / lexical
         # —— 星辰融合：相似的记忆融合、归纳、进化成一颗新星（成员不删除，可拆开还原）——
         "fuse_auto": True,          # 自动融合
         "fuse_every_new": 8,        # 每新增多少颗星检查一次
@@ -141,6 +146,7 @@ DEFAULT_CONFIG = {
         "qwen_base_url_anthropic": "https://maas.qianwenaiapi.com/apps/anthropic",
         "qwen_api_key": "",
         "qwen_model": "qwen3.8-omni-flash",
+        "qwen_model_ref": "",
         "qwen_video_mode": "video", # video = 帧序列按「视频」传（失败自动退回多图）；images = 每帧一张图
         "qwen_audio_out": False,    # 让模型直接出语音（预留，未实测）
         "qwen_voice": "Cherry",
@@ -228,6 +234,7 @@ DEFAULT_CONFIG = {
     # —— 模型服务（v0.8.0）：服务商列表 + 默认模型；保存后自动映射到 llm / eye / embed ——
     "providers": [],
     "defaults": {"chat": "", "maintain": "", "vision": "", "embed": ""},
+    "model_efforts": {"chat": {}, "maintain": {}, "vision": {}},
     "model_choices": {"chat": [], "vision": []},
     "server": {"host": "127.0.0.1", "port": 7860, "open_browser": True},
     "secrets_encrypted": False,
@@ -335,8 +342,10 @@ def load_raw_config() -> dict:
         if CONFIG_PATH.exists():
             try:
                 data = json.loads(CONFIG_PATH.read_text("utf-8"))
-            except Exception:
-                data = {}
+            except (UnicodeError, json.JSONDecodeError) as exc:
+                raise ValueError("配置文件损坏，已保留原文件，请从备份恢复") from exc
+            if not isinstance(data, dict):
+                raise ValueError("配置文件不是 JSON 对象，已保留原文件")
         else:
             data = {}
         return _deep_merge(DEFAULT_CONFIG, data)
@@ -375,6 +384,21 @@ def _migrate_legacy(cfg: dict) -> None:
             cfg["defaults"]["chat"] = "legacy::" + cfg["llm"]["model"]
 
 
+def model_effort(cfg: dict, role: str, ref: str | None = None) -> str:
+    from . import upstream
+
+    if role not in ("chat", "maintain", "vision"):
+        return "default"
+    default_ref = (cfg.get("defaults") or {}).get(role) or ""
+    ref = default_ref if ref is None else ref
+    levels = (cfg.get("model_efforts") or {}).get(role) or {}
+    if ref in levels:
+        return upstream.norm_effort(levels[ref])
+    if role == "chat" and ref == default_ref and not levels:
+        return upstream.norm_effort((cfg.get("llm") or {}).get("agent_effort"))
+    return "default"
+
+
 def apply_providers(cfg: dict) -> dict:
     """把「模型服务 → 默认模型」映射回各模块原来读取的字段；旧版只填了 llm 的，自动变成一个服务商。"""
     from . import providers as pv
@@ -403,7 +427,8 @@ def apply_providers(cfg: dict) -> dict:
 
 def save_config(new_cfg: dict) -> dict:
     """保存配置。new_cfg 为明文；若已开启加密，写盘前自动加密机密字段。"""
-    with _lock:
+    with _lock, file_mutex(CONFIG_PATH.with_suffix(".lock")):
+        load_raw_config()
         cfg = _deep_merge(DEFAULT_CONFIG, new_cfg)
         if cfg.get("secrets_encrypted"):
             if not _master_passphrase:
@@ -414,10 +439,31 @@ def save_config(new_cfg: dict) -> dict:
 
 
 def update_config(patch: dict) -> dict:
+    with _lock, file_mutex(CONFIG_PATH.with_suffix(".lock")):
+        return _update_config_locked(patch)
+
+
+def _update_config_locked(patch: dict) -> dict:
     cur = _load_settings()
     raw = load_raw_config()
     # 未解锁时保留原密文，避免把空值写回
     patch = dict(patch or {})
+    legacy_ref = cur["defaults"].get("chat")
+    if not legacy_ref and not cur.get("providers") and cur["llm"].get("model") and cur["llm"].get("api_key"):
+        legacy_ref = "legacy::" + cur["llm"]["model"]
+    if legacy_ref and not cur["model_efforts"]["chat"]:
+        level = model_effort(cur, "chat")
+        if level != "default":
+            cur["model_efforts"]["chat"][legacy_ref] = level
+    if "model_efforts" in patch:
+        from . import upstream
+
+        scopes = patch.get("model_efforts")
+        patch["model_efforts"] = {
+            role: {ref: upstream.norm_effort(level) for ref, level in levels.items() if isinstance(ref, str) and "::" in ref}
+            for role, levels in (scopes.items() if isinstance(scopes, dict) else ())
+            if role in ("chat", "maintain", "vision") and isinstance(levels, dict)
+        }
     if isinstance(patch.get("providers"), list):   # 列表整体替换：Key 留空 / 掩码时沿用原值
         old = {p.get("id"): p for p in cur.get("providers") or []}
         for p in patch["providers"]:
@@ -445,7 +491,7 @@ def update_config(patch: dict) -> dict:
 
 
 def enable_secret_encryption(passphrase: str) -> None:
-    with _lock:
+    with _lock, file_mutex(CONFIG_PATH.with_suffix(".lock")):
         cfg = _load_settings()
         if not passphrase:
             raise ValueError("主密码不能为空")
@@ -456,7 +502,7 @@ def enable_secret_encryption(passphrase: str) -> None:
 
 
 def disable_secret_encryption() -> None:
-    with _lock:
+    with _lock, file_mutex(CONFIG_PATH.with_suffix(".lock")):
         if not secrets_unlocked():
             raise PermissionError("请先解锁")
         cfg = _load_settings()
@@ -484,16 +530,31 @@ def masked_config() -> dict:
 
 
 def _atomic_write_json(path: Path, data) -> None:
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
-    os.replace(tmp, path)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        durable_replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 # ---------- 运行状态（整理进度、上次备份时间等） ----------
 
 def load_state() -> dict:
-    with _lock:
+    from .snapshot_guard import soul_guard
+
+    with soul_guard(), _lock:
         if STATE_PATH.exists():
             try:
                 return json.loads(STATE_PATH.read_text("utf-8"))
@@ -503,12 +564,16 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    with _lock:
+    from .snapshot_guard import soul_guard
+
+    with soul_guard(), _lock:
         _atomic_write_json(STATE_PATH, state)
 
 
 def update_state(**kw) -> dict:
-    with _lock:
+    from .snapshot_guard import soul_guard
+
+    with soul_guard(), _lock, file_mutex(STATE_PATH.with_suffix(".lock")):
         st = load_state()
         st.update(kw)
         save_state(st)

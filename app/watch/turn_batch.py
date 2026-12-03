@@ -21,6 +21,16 @@ class Progress(Enum):
     RETRY = auto()
 
 
+def _needs_completion(turn: Turn, phase: str, force: bool) -> bool:
+    return not turn.turn_complete and (not force or turn.delegated or phase == "started")
+
+
+def _native_phase(turn: Turn) -> str:
+    if turn.client == "codex" and not turn.delegated and codex_capture.enabled():
+        return turn.native_phase
+    return ""
+
+
 class TurnBatch:
     def __init__(self, cfg, watch_cfg, *, status, client_stats, save):
         self.cfg = cfg
@@ -63,25 +73,30 @@ class TurnBatch:
         return progress
 
     def _process(self, turn: Turn, cursor: dict | None, *, force: bool) -> Progress:
-        phase = turn.native_phase if codex_capture.enabled() and not turn.delegated else ""
-        if not turn.turn_complete and (not force or turn.delegated or phase == "started"):
+        phase = _native_phase(turn)
+        if _needs_completion(turn, phase, force):
             return Progress.PENDING
         if phase in ("aborted", "started") or is_trivial(turn, self.min_chars):
             self.report.skipped()
             return Progress.ADVANCE
         self.report.begin(turn.client)
         try:
-            key = codex_capture.ordinary_key(turn)
-            result = codex_capture.normal(turn, self.cfg, key) if key else extract.process_turn(turn, self.cfg)
-            self.report.captured(turn.client, result)
-            if cursor is not None:
-                cursor["f"] = 0
+            result = self._capture(turn)
         except codex_capture.Busy:
             return Progress.RETRY
         except Exception as exc:  # noqa: BLE001
             self.report.failed(turn.client, exc)
             return self._failure_progress(cursor)
+        self.report.captured(turn.client, result)
+        if cursor is not None:
+            cursor["f"] = 0
         return Progress.ADVANCE
+
+    def _capture(self, turn: Turn) -> dict | None:
+        key = codex_capture.ordinary_key(turn)
+        if key:
+            return codex_capture.normal(turn, self.cfg, key)
+        return extract.process_turn(turn, self.cfg)
 
     @staticmethod
     def _failure_progress(cursor: dict | None) -> Progress:

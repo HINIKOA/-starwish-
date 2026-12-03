@@ -47,6 +47,7 @@ jobs:
           STARWISH_NO_WATCH: "1"
           STARWISH_NO_EMBED_BOOT: "1"
           STARWISH_NO_DAILY: "1"
+          STARWISH_NO_SCHEDULER: "1"
           STARWISH_GRAPHFLOW_CODEX_TEST: "0"
         run: |
           set -euo pipefail
@@ -54,9 +55,14 @@ jobs:
             tests.test_skill_approval tests.test_codex_skill_review tests.test_codex_capture \
             tests.test_codex_precompact tests.test_codex_session_memory tests.test_scoped_memory \
             tests.test_recall_quality tests.test_preset_categories tests.graphflow_codex_test \
-            tests.test_windows_build_lock tests.test_watch_sources
+            tests.test_windows_build_lock tests.test_watch_sources tests.test_integrity_repairs \
+            tests.test_proposal_redo tests.test_snapshot_crash_recovery tests.test_eye_probe \
+            tests.graphflow_edits_test tests.graphflow_read_receipts_test
+          python -B -X utf8 tests/graphflow_test.py
           python -B -X utf8 tests/watch_test.py
           python -B -X utf8 tests/fusion_test.py
+          python -B -X utf8 tests/archive_integrity_test.py
+          python -B -X utf8 tests/eye_test.py
           python -B -X utf8 tests/smoke_test.py
 
   windows-runtime:

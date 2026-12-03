@@ -1,6 +1,7 @@
 """Report capture outcomes separately from source checkpoint advancement."""
 from __future__ import annotations
 
+import logging
 import time
 
 from .. import jobs
@@ -8,6 +9,7 @@ from ..db import log_event
 from .adapters import CLIENTS
 
 _LABELS = {"stars": "星", "proposals": "核心提案", "fragments": "任务碎片", "closed": "闭环", "failed": "任务失败"}
+log = logging.getLogger("starwish.watch")
 
 
 class TurnReport:
@@ -43,7 +45,10 @@ class TurnReport:
         message = f"{type(exc).__name__}: {exc}"[:300]
         self.client_stats(client)["last_error"] = message
         self.status["last_error"] = message
-        log_event("watch_error", client=client, error=message)
+        try:
+            log_event("watch_error", client=client, error=message)
+        except OSError:
+            log.warning("Could not save watch error for %s", client, exc_info=True)
 
     def finish(self, *, retry: bool = False, interrupted: bool = False) -> None:
         self.status["last_run"] = time.time()
@@ -70,5 +75,5 @@ class TurnReport:
                 from .. import organize
 
                 organize.schedule()
-            except Exception:
-                pass
+            except (OSError, RuntimeError):
+                log.warning("Could not schedule organize after capture", exc_info=True)

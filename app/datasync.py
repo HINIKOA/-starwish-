@@ -21,6 +21,7 @@ import requests
 
 from . import config, core, stars, sync
 from .db import get_conn, log_event
+from .snapshot_guard import soul_guard
 
 CST = timezone(timedelta(hours=8))     # Asia/Shanghai（无夏令时；不依赖 tzdata，Windows 也准）
 CHANGED = "MAX(created_at, COALESCE(updated_at, 0), COALESCE(deleted_at, 0))"
@@ -37,6 +38,7 @@ def ensure_uids() -> int:
     return len(rows)
 
 
+@soul_guard()
 def export_delta(since: float = 0) -> dict:
     """水位线之后新增 / 修改 / 隐藏的星（不含被融合吸收的成员）+ 核心记忆。"""
     ensure_uids()
@@ -55,6 +57,7 @@ def _changed(d: dict) -> float:
     return max(float(d.get("created_at") or 0), float(d.get("updated_at") or 0), float(d.get("deleted_at") or 0))
 
 
+@soul_guard()
 def import_delta(delta: dict, source: str = "sync") -> dict:
     if not isinstance(delta, dict) or delta.get("format") != "starwish-delta-1":
         raise ValueError("不是星愿的增量数据")
@@ -371,6 +374,7 @@ def clear_cache() -> int:
     return freed
 
 
+@soul_guard(exclusive=True)
 def reset_data() -> dict:
     """重置：先做一次本地快照（可恢复），再清空星星、提案、向量、任务与核心记忆。设置保留。"""
     snap = sync.local_snapshot()

@@ -61,12 +61,18 @@ def recall(query: str, budget_tokens: int = 600) -> str:
     return r["text"] or (empty if estimate_tokens(empty) <= r["budget_tokens"] else "")
 
 
-def recall_detail(star_id: int) -> str:
-    """查看某颗星的全文、标签、来源以及原始对话片段（如有）。"""
-    d = stars.recall_detail(int(star_id))
+def recall_detail(star_id: int, evidence_id: int | None = None) -> str:
+    """查看星星全文及原文。融合来源用可见星编号作为 star_id，再传来源编号 evidence_id。"""
+    if evidence_id is not None and evidence_id != star_id:
+        if (config.load_raw_config().get("core") or {}).get("owner_token"):
+            return "（融合来源需要主人验证，请在星愿面板中下钻。）"
+        d = stars.recall_source(star_id, evidence_id)
+    else:
+        d = stars.recall_detail(star_id)
     if not d:
         return "（不存在这颗星）"
-    keep = {k: d[k] for k in ("id", "content", "summary", "tags", "created_at", "importance", "source", "raw") if k in d}
+    keep = {k: d[k] for k in ("id", "content", "summary", "tags", "created_at", "importance", "source", "raw",
+                              "provenance") if k in d}
     return _j(keep)
 
 
@@ -322,8 +328,18 @@ def graphflow_diagnose(rootDir: str = "", nodeLimit: int | None = None, edgeLimi
 
 def graphflow_index(mode: Literal["incremental", "full"] = "incremental", filePath: str = "",
                     rootDir: str = "") -> str:
-    """以 incremental（默认）或 full 刷新进程内隔离索引，不改仓库。filePath 须为工作区相对路径；只查状态用 graphflow_diagnose。"""
-    return _j(graphflow.reindex(mode, filePath, rootDir))
+    """刷新已授权工作区的进程内索引，不改仓库。filePath 须为工作区相对路径；待授权时在星愿面板处理后重试。"""
+    try:
+        return _graphflow_readonly(rootDir, graphflow.reindex, mode, filePath)
+    except graphflow.GraphFlowError as exc:
+        code = exc.code_status or {
+            400: "invalid_index_request", 403: "workspace_access_denied", 404: "index_target_not_found",
+            429: "graphflow_index_busy", 504: "graphflow_index_timeout",
+        }.get(exc.status_code, "graphflow_index_failed")
+        return _j({"ok": False, "code_status": code, "summary": str(exc)})
+    except (OSError, RuntimeError):
+        return _j({"ok": False, "code_status": "graphflow_index_failed",
+                   "summary": "无法访问工作区或运行索引引擎，请检查配置后重试。"})
 
 
 def graphflow_insight(task: str, rootDir: str = "", query: str = "", target: str = "", intent: str = "review",
@@ -634,7 +650,10 @@ def run_sdk(presence) -> bool:
 def main():
     with mcp_connections.Presence() as presence:
         init_db()
-        core.load_core()
+        try:
+            core.load_core()
+        except core.CoreCorruptError as exc:
+            print(str(exc), file=sys.stderr)
         if os.environ.get("STARWISH_MCP_FALLBACK") == "1" or not run_sdk(presence):
             run_fallback(presence)
 

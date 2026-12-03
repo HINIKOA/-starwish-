@@ -18,7 +18,7 @@ PUBLIC_DOCS = frozenset({
     "graphflow-roadmap.md", "screenshot-core.png", "screenshot-drawers.png", "screenshot-eye.png",
     "screenshot-map-grown.png", "screenshot-map-start.png", "screenshot-settings-appearance.png",
     "screenshot-settings-data.png", "screenshot-settings-defaults.png", "screenshot-settings-providers.png",
-    "screenshot-skills-detail.png", "screenshot-skills-list.png", "screenshot-skills.png",
+    "screenshot-skills-detail.png", "screenshot-skills-list.png", "screenshot-skills.png", "starwish-overview.webp",
 })
 _USER_DOCS = ("README.md", "项目说明.md", "使用说明书.md", "CHANGELOG.md")
 _DEV_HEADINGS = ("测试", "自测", "尚未实测")

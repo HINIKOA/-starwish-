@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from datetime import datetime
 
 from . import config
+from .events_io import append_event
+from .snapshot_guard import soul_guard
 
 _init_lock = threading.Lock()
 _initialized_for: str | None = None
@@ -88,7 +90,78 @@ def _connect(timeout: float = 30) -> sqlite3.Connection:
     return conn
 
 
+def _init_memory_tokens(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+    existing = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='star_token_counts'"
+    ).fetchone()
+    conn.execute("CREATE TABLE IF NOT EXISTS star_token_counts (star_id INTEGER PRIMARY KEY, tokens INTEGER)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_star_tokens_dirty ON star_token_counts(star_id) WHERE tokens IS NULL")
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS star_tokens_insert AFTER INSERT ON stars BEGIN
+            DELETE FROM star_token_counts WHERE star_id = NEW.id;
+            INSERT INTO star_token_counts(star_id)
+                SELECT NEW.id WHERE NEW.deleted_at IS NULL AND NEW.fused_into IS NULL;
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS star_tokens_update AFTER UPDATE OF id, content, deleted_at, fused_into ON stars
+        WHEN OLD.id != NEW.id OR OLD.content IS NOT NEW.content
+            OR OLD.deleted_at IS NOT NEW.deleted_at OR OLD.fused_into IS NOT NEW.fused_into
+        BEGIN
+            DELETE FROM star_token_counts WHERE star_id = OLD.id;
+            INSERT OR REPLACE INTO star_token_counts(star_id)
+                SELECT NEW.id WHERE NEW.deleted_at IS NULL AND NEW.fused_into IS NULL;
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS star_tokens_delete AFTER DELETE ON stars BEGIN
+            DELETE FROM star_token_counts WHERE star_id = OLD.id;
+        END
+    """)
+    if not existing:
+        conn.execute("INSERT INTO star_token_counts(star_id) SELECT id FROM stars WHERE "
+                     "deleted_at IS NULL AND fused_into IS NULL")
+    conn.commit()
+
+
+def _init_semantic_revision(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS semantic_revision (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            stamp BLOB NOT NULL
+        );
+        INSERT OR IGNORE INTO semantic_revision VALUES (1, randomblob(16));
+        CREATE TRIGGER IF NOT EXISTS semantic_vectors_insert AFTER INSERT ON embeddings BEGIN
+            UPDATE semantic_revision SET stamp=randomblob(16) WHERE singleton=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS semantic_vectors_update AFTER UPDATE ON embeddings BEGIN
+            UPDATE semantic_revision SET stamp=randomblob(16) WHERE singleton=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS semantic_vectors_delete AFTER DELETE ON embeddings BEGIN
+            UPDATE semantic_revision SET stamp=randomblob(16) WHERE singleton=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS semantic_stars_insert AFTER INSERT ON stars BEGIN
+            UPDATE semantic_revision SET stamp=randomblob(16) WHERE singleton=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS semantic_stars_update AFTER UPDATE OF id, deleted_at, fused_into ON stars
+        WHEN OLD.id != NEW.id OR OLD.deleted_at IS NOT NEW.deleted_at OR OLD.fused_into IS NOT NEW.fused_into BEGIN
+            UPDATE semantic_revision SET stamp=randomblob(16) WHERE singleton=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS semantic_stars_delete AFTER DELETE ON stars BEGIN
+            UPDATE semantic_revision SET stamp=randomblob(16) WHERE singleton=1;
+        END;
+        COMMIT;
+    """)
+
+
 def init_db(*, force: bool = False, timeout: float = 30) -> None:
+    with soul_guard():
+        _init_db(force=force, timeout=timeout)
+
+
+def _init_db(*, force: bool = False, timeout: float = 30) -> None:
     global _initialized_for, FTS_OK
     with _init_lock:
         key = str(config.DB_PATH)
@@ -124,6 +197,8 @@ def init_db(*, force: bool = False, timeout: float = 30) -> None:
             except sqlite3.OperationalError:
                 FTS_OK = False
             conn.commit()
+            _init_memory_tokens(conn)
+            _init_semantic_revision(conn)
         finally:
             conn.close()
         _initialized_for = key
@@ -131,16 +206,17 @@ def init_db(*, force: bool = False, timeout: float = 30) -> None:
 
 @contextmanager
 def get_conn(*, timeout: float = 30):
-    init_db(timeout=timeout)
-    conn = _connect(timeout)
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    with soul_guard():
+        init_db(timeout=timeout)
+        conn = _connect(timeout)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 # ---------------- 分词 ----------------
@@ -218,24 +294,35 @@ def estimate_tokens(text: str) -> int:
     return int(cjk + other / 3.5 + 0.999)
 
 
+def active_memory_tokens(conn: sqlite3.Connection) -> int:
+    """Start the stats snapshot and refresh only changed active bodies."""
+    conn.execute("BEGIN")
+    if conn.execute("SELECT 1 FROM star_token_counts WHERE tokens IS NULL LIMIT 1").fetchone():
+        # Upgrade before reading dirty rows; another process may have refreshed them already.
+        conn.rollback()
+        conn.execute("BEGIN IMMEDIATE")
+        while rows := conn.execute(
+            "SELECT t.star_id, s.content FROM star_token_counts t JOIN stars s ON s.id=t.star_id "
+            "WHERE t.tokens IS NULL LIMIT 512"
+        ).fetchall():
+            conn.executemany("UPDATE star_token_counts SET tokens=? WHERE star_id=?",
+                             ((estimate_tokens(content), sid) for sid, content in rows))
+    return conn.execute("SELECT COALESCE(SUM(tokens), 0) FROM star_token_counts").fetchone()[0]
+
+
 # ---------------- 事件日志（只追加，永久可追溯） ----------------
-_ev_lock = threading.Lock()
-
-
 def log_event(etype: str, **data) -> None:
     config.ensure_dirs()
     rec = {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "t": time.time(), "type": etype}
     rec.update(data)
-    line = json.dumps(rec, ensure_ascii=False)
-    with _ev_lock:
-        with open(config.EVENTS_PATH, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+    append_event(config.EVENTS_PATH, rec)
 
 
+@soul_guard()
 def read_events(limit: int = 100) -> list[dict]:
     if not config.EVENTS_PATH.exists():
         return []
-    with open(config.EVENTS_PATH, "r", encoding="utf-8") as f:
+    with open(config.EVENTS_PATH, "rb") as f:
         lines = f.readlines()[-limit:]
     out = []
     for ln in reversed(lines):

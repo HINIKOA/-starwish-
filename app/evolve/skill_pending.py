@@ -7,6 +7,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
+from ..snapshot_guard import soul_guard
 from .skill_format import SkillError
 from .skill_storage import file_lock
 
@@ -47,10 +48,17 @@ class PendingQueue:
 
     @contextmanager
     def locked(self):
-        with self.lock, file_lock(self.path().with_suffix(".lock")):
+        with soul_guard(), self.lock, file_lock(self.path().with_suffix(".lock")):
             yield
 
     def read(self) -> list[dict]:
+        try:
+            with self.locked():
+                return self._read_locked()
+        except OSError as exc:
+            raise SkillError(_UNREADABLE) from exc
+
+    def _read_locked(self) -> list[dict]:
         path = self.path()
         try:
             items = json.loads(path.read_text("utf-8"))
@@ -77,7 +85,7 @@ class PendingQueue:
     def stage(self, op: dict, reason: str, scan, source: str) -> dict:
         with self.locked():
             record = _record(op, reason, scan, source, time.time())
-            self.write(self.read() + [record])
+            self.write(self._read_locked() + [record])
             return record
 
     def stage_codex(self, operations: list[dict], *, workspace: str, session_id: str, batch: str,
@@ -87,7 +95,7 @@ class PendingQueue:
         with self.locked():
             if not authorize():
                 return []
-            items = self.read()
+            items = self._read_locked()
             if any(rec.get("review_batch") == batch for rec in items):
                 return []
             now = time.time()
@@ -100,7 +108,7 @@ class PendingQueue:
 
     def decide(self, pid: str, approve: bool, *, apply, audit) -> dict:
         with self.locked():
-            items = self.read()
+            items = self._read_locked()
             record = next((item for item in items if item["id"] == pid), None)
             if record is None:
                 raise KeyError("待审项不存在")

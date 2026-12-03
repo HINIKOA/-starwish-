@@ -119,10 +119,11 @@ def main():
 
     print("== 自动融合")
     cfg = config.load_config()
-    config.update_state(last_fuse_t=time.time())
+    anchor = time.time()
+    config.update_state(last_fuse_t=anchor)
     check("新星不够 8 颗时不触发", fusion.auto_fuse(cfg) == [])
     for k in range(8):
-        stars.add_star(f"主人收藏了第{k + 1}张黑胶唱片，是爵士乐专辑《夜色{k}》", created_at=time.time() + k)
+        stars.add_star(f"主人收藏了第{k + 1}张黑胶唱片，是爵士乐专辑《夜色{k}》", created_at=anchor + 1 + k)
     done = fusion.auto_fuse(cfg)
     check("攒够 8 颗新星自动融合相似的那组（黑胶唱片）", done and any("黑胶" in d["star"]["content"] for d in done), str([d["members"] for d in done]))
     check("一组最多 6 颗", all(len(d["members"]) <= int(cfg["memory"]["fuse_max_group"]) for d in done))

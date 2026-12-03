@@ -70,6 +70,9 @@ class CodexDecoder:
         self.replies.add(key)
 
     def _context(self, payload, end):
+        session = self.rollout_id or self.meta["session_id"]
+        if (self.rollout_id or self.explicit_session) and payload.get("thread_id") not in (None, session):
+            return
         self.task.context(self.builder, payload, self.user_id)
         self.builder.touch(end)
 
@@ -85,7 +88,10 @@ class CodexDecoder:
                 and self.task.offset is not None)
 
     def _item(self, payload, ts, start, end, turn_id):
-        item = payload["item"]
+        item = payload.get("item")
+        if not isinstance(item, dict):
+            self.builder.touch(end)
+            return
         session_id = self.meta["session_id"]
         kind = item.get("type")
         if kind == "UserMessage":
@@ -108,11 +114,14 @@ class CodexDecoder:
             return
         if self.task.turn_id and turn_id != self.task.turn_id:
             return
+        self._turn_event(kind, payload, ts, start, end, turn_id)
+
+    def _turn_event(self, kind, payload, ts, start, end, turn_id):
         if kind == "user_message":
             self._user(payload.get("message"), ts, start, end, turn_id)
         elif kind == "agent_message":
             self._reply(payload.get("message"), end)
-        elif kind == "item_completed" and isinstance(payload.get("item"), dict):
+        elif kind == "item_completed":
             self._item(payload, ts, start, end, turn_id)
         elif kind in ("task_complete", "turn_complete"):
             self._complete(payload, end)

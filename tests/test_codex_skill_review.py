@@ -11,6 +11,8 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
+
 from app import config, db
 from app.evolve import codex_review, codex_review_candidates, codex_review_intake, codex_skill_document, review, skills
 from app.watch.turns import Turn
@@ -206,6 +208,33 @@ class CodexSkillReviewTest(unittest.TestCase):
         with db.get_conn() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM codex_review_jobs").fetchone()[0], 0)
         self.assertEqual(self.queue_state(), [(_ONE, 1, None), (_ONE, 1, None)])
+
+    def test_provider_timeout_retries_without_retiring_turns(self):
+        self.add(1)
+        self.add(2)
+        with patch("app.maintenance.chat", side_effect=httpx.ReadTimeout("fixture")):
+            self.assertEqual(codex_review.run_once(self.cfg), {"ok": False, "retry": True})
+        self.assertEqual(review.status()["codex_review"]["retry"], 1)
+        self.assertEqual(sum(not row[1] for row in self.queue_state()), 2)
+
+    def test_unexpected_error_surfaces_without_scheduling_a_model_retry(self):
+        self.add(1)
+        self.add(2)
+        with patch("app.maintenance.chat", side_effect=RuntimeError("fixture")):
+            with self.assertRaisesRegex(RuntimeError, "fixture"):
+                codex_review.run_once(self.cfg)
+        with db.get_conn() as conn:
+            job = conn.execute("SELECT phase FROM codex_review_jobs").fetchone()
+        self.assertEqual(job[0], "model")
+        self.assertEqual(sum(not row[1] for row in self.queue_state()), 2)
+
+    def test_malformed_review_shape_is_retryable_not_an_empty_review(self):
+        self.add(1)
+        self.add(2)
+        with patch("app.maintenance.chat", return_value='{"skills":{}}'):
+            self.assertEqual(codex_review.run_once(self.cfg), {"ok": False, "retry": True})
+        self.assertFalse(skills.list_pending())
+        self.assertEqual(sum(not row[1] for row in self.queue_state()), 2)
 
     def test_failed_model_can_retry_and_revoked_scope_does_not_publish(self):
         self.add(1)
@@ -422,6 +451,36 @@ class CodexSkillReviewTest(unittest.TestCase):
         with patch("app.evolve.codex_review_store.time.time", return_value=time.time() + 600):
             self.assertIsNone(codex_review.run_once(self.cfg))
         self.assertEqual(len(codex_review.recoveries()), 1)
+
+    def test_unexpected_post_replace_failure_is_visible_and_never_retried(self):
+        self.add(1)
+        self.add(2)
+        with (patch("app.maintenance.chat", return_value=self.output()),
+              patch.object(skills, "log_event", side_effect=RuntimeError("fixture unexpected failure"))):
+            with self.assertRaisesRegex(RuntimeError, "fixture unexpected failure"):
+                codex_review.run_once(self.cfg)
+        self.assertEqual(len(skills.list_pending()), 1)
+        self.assertEqual(codex_review.status()["uncertain"], 1)
+        self.assertIsNone(codex_review.run_once(self.cfg))
+
+    def test_recovery_audit_failure_does_not_undo_committed_acknowledgement(self):
+        self.add(1)
+        self.add(2)
+        scope, token, through, _, _ = codex_review._claim(2, only_session=_ONE)
+        self.assertTrue(codex_review._mark(scope, token, "model", "uncertain"))
+        with (patch("app.evolve.codex_review_recovery.log_event", side_effect=OSError("fixture audit failure")),
+              self.assertLogs("starwish.evolve", level="WARNING")):
+            self.assertEqual(codex_review.acknowledge(token, through), 2)
+        self.assertEqual(codex_review.recoveries(), [])
+        self.assertEqual(codex_review.status()["reviewed_turns"], 2)
+
+    def test_status_distinguishes_legacy_store_from_unavailable_database(self):
+        with db.get_conn() as conn:
+            self.assertIsNotNone(conn.execute("SELECT 1").fetchone())
+        self.assertEqual(codex_review.status()["pending_turns"], 0)
+        self.assertNotIn("unavailable", codex_review.status())
+        with patch.object(codex_review.store, "read_snapshot", side_effect=sqlite3.OperationalError("fixture busy")):
+            self.assertTrue(codex_review.status()["unavailable"])
 
     def test_legacy_ambiguous_job_requires_latest_explicit_watermark(self):
         self.add(1)

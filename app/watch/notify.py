@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import threading
 
@@ -17,6 +18,7 @@ from . import notify_transport
 MAX_FIELD = 20000
 _MAX_STDIN = 1024 * 1024
 _DROP = {"background_tasks", "session_crons", "tool_input", "tool_response"}
+log = logging.getLogger("starwish.watch.notify")
 
 
 def _json_object(raw: bytes | str) -> dict:
@@ -36,7 +38,7 @@ def _read_stdin(timeout: float = 2.0) -> dict:
     try:
         if s.isatty():
             return {}
-    except Exception:
+    except (OSError, ValueError):
         return {}
     box: list[bytes | str] = []
 
@@ -44,7 +46,7 @@ def _read_stdin(timeout: float = 2.0) -> dict:
         try:
             box.append(getattr(s, "buffer", s).read(_MAX_STDIN + 1))
         except (OSError, ValueError):
-            pass
+            box.append(b"")
     t = threading.Thread(target=rd, daemon=True)
     t.start()
     t.join(timeout)
@@ -72,14 +74,17 @@ def send(client: str, payload: dict, timeout: float = 2.0) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if "--notify" not in argv:
+        return 0
     try:
         i = argv.index("--notify")
         rest = argv[i + 1:]
         client = rest[0] if rest and not rest[0].lstrip().startswith("{") else "claude"
         raw = next((a for a in reversed(rest) if a.lstrip().startswith("{")), None)
         send(client, _trim(_read_stdin() if raw is None else _json_object(raw)))
-    except Exception:
-        pass
+    except Exception as exc:
+        # The client hook must exit successfully even if capture failed. Never print its payload.
+        log.warning("Hook notification could not be delivered: %s", type(exc).__name__)
     return 0
 
 

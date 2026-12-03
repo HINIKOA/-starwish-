@@ -19,13 +19,14 @@ def authorized(workspace: str) -> bool:
     return local_soul(config.SOUL_DIR) and git_root(path) == path and manual_grant(config.SOUL_DIR, path)
 
 
-def _eligible(turn: Turn) -> bool:
-    if turn.client != "codex" or turn.delegated or not turn.turn_complete:
-        return False
-    if not (native_id(turn.session_id) and native_id(turn.native_turn_id)):
-        return False
+def _valid_evidence(turn: Turn) -> bool:
     return (isinstance(turn.user_text, str) and bool(turn.user_text.strip())
             and (turn.assistant_text is None or isinstance(turn.assistant_text, str)))
+
+
+def _eligible(turn: Turn) -> bool:
+    return (turn.client == "codex" and not turn.delegated and turn.turn_complete
+            and native_id(turn.session_id) and native_id(turn.native_turn_id) and _valid_evidence(turn))
 
 
 def ingest(turn: Turn, cfg: dict) -> int:

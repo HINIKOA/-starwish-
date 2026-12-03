@@ -1,6 +1,7 @@
 """Evidence-gated candidate retrieval for model-facing memory recall."""
 from __future__ import annotations
 
+import json
 import math
 import re
 
@@ -17,6 +18,18 @@ _FILLER = re.compile(
 )
 _GENERAL = {"规则", "约定", "记录", "情况", "设定", "含义", "内容", "要求", "意思", "是在", "是指", "一个", "它的", "里的"}
 _VECTOR_MARGIN = 0.05
+_IDENTIFIER = re.compile(r"(?<![a-z0-9_-])(?=[a-z0-9_-]*[0-9])[a-z][a-z0-9]*[-_][a-z0-9]+(?:[-_][a-z0-9]+)*(?![a-z0-9_-])")
+_NUMBER = r"(?:\d+(?:[.．]\d+)?|[零〇一二两三四五六七八九十百千万亿]+)"
+_FACT_SLOTS = (
+    (re.compile(r"密码|口令|通行码"),
+     re.compile(r"(?:密码|口令|通行码)\s*(?:是|为|设为|[:：=])\s*[^\s，。？?；;]{2,}")),
+    (re.compile(r"(?:金额|保额|费用|价格|预算|售价).{0,10}(?:多少|几|何)"),
+     re.compile(_NUMBER + r"\s*(?:元|块|美元|港币|欧元|人民币)|[¥￥$€]\s*\d")),
+    (re.compile(r"(?:周期|时长|期限|耗时).{0,10}(?:多久|多少|几年|几天|几小时)"),
+     re.compile(r"(?:周期|时长|期限|耗时)\s*(?:约为|大约|通常为|是|为|约|需|[:：=])?\s*"
+                + _NUMBER + r"\s*(?:秒钟?|分钟?|小时|天|日|周|个月|月|年)(?!期)")),
+)
+_NON_ANSWER = re.compile(r"^(?:什么|多少|未知|不详|待定|未定|无记录|未记录)")
 
 
 def work_titles(text: str) -> set[str]:
@@ -66,16 +79,18 @@ def _evidence(row, focus: str, terms: set[str], titles: set[str]) -> float:
     return 0.0
 
 
-def _lexical_rows(conn, focus: str, terms: set[str], titles: set[str], limit: int):
+def _lexical_rows(conn, focus: str, terms: set[str], titles: set[str], limit: int, scope_ids: set[int] | None):
     search_text = " ".join((focus, *sorted(titles)))
     q = db.fts_query(search_text) or (
         db.fts_query(search_text, unigram=True) if len(search_text.strip()) == 1 else ""
     )
+    scope_sql = " AND s.id IN (SELECT value FROM json_each(?))" if scope_ids is not None else ""
+    scope_params = (json.dumps(sorted(scope_ids)),) if scope_ids is not None else ()
     if q and db.FTS_OK:
         return conn.execute(
             "SELECT s.id,s.content,s.summary,s.tags,bm25(stars_fts) AS distance FROM stars_fts f "
             "JOIN stars s ON s.id=f.rowid WHERE stars_fts MATCH ? AND s.deleted_at IS NULL AND s.fused_into IS NULL "
-            "ORDER BY distance,s.id LIMIT ?", (q, limit)).fetchall()
+            f"{scope_sql} ORDER BY distance,s.id LIMIT ?", (q, *scope_params, limit)).fetchall()
     needles = list(dict.fromkeys([focus, *sorted(titles), *sorted(terms, key=lambda t: (-len(t), t))]))[:12]
     needles = [t for t in needles if t and (_CJK.search(t) or _WORDS.search(t))]
     if not needles:
@@ -83,30 +98,106 @@ def _lexical_rows(conn, focus: str, terms: set[str], titles: set[str], limit: in
     clauses = " OR ".join("(instr(lower(s.content),?)>0 OR instr(lower(s.summary),?)>0)" for _ in needles)
     return conn.execute(
         "SELECT s.id,s.content,s.summary,s.tags,0 AS distance FROM stars s WHERE s.deleted_at IS NULL "
-        f"AND s.fused_into IS NULL AND ({clauses}) ORDER BY s.id LIMIT ?",
-        (*[t for t in needles for _ in range(2)], limit)).fetchall()
+        f"AND s.fused_into IS NULL AND ({clauses}){scope_sql} ORDER BY s.id LIMIT ?",
+        (*[t for t in needles for _ in range(2)], *scope_params, limit)).fetchall()
 
 
-def candidates(conn, query: str, cfg: dict, limit: int = 200) -> dict[int, float]:
+def _plain_literal(query: str, focus: str, row) -> bool:
+    # Skip vectors only for narrow literal lookups, never for questions or fuzzy coverage scores.
+    if not 2 <= len(focus) <= 40 or focus != " ".join(query.casefold().split()):
+        return False
+    if any(ch in focus for ch in "?？。！!，,；;"):
+        return False
+    for field in ("content", "summary"):
+        value = " ".join(row[field].casefold().split())
+        if re.search(r"(?<![a-z0-9])" + re.escape(focus) + r"(?![a-z0-9])", value):
+            return True
+    return False
+
+
+def _supports_requested_fact(text: str, slots) -> bool:
+    for slot in slots:
+        matches = slot.finditer(text)
+        if not any(not _NON_ANSWER.match(re.split(r"[:：=]|设为|是|为", m[0], maxsplit=1)[-1].strip())
+                   for m in matches):
+            return False
+    return True
+
+
+def _adaptive_admission(query: str, titles: set[str]):
+    """Constrain explicit references and typed fact requests independently of similarity."""
+    identifiers = set(_IDENTIFIER.findall(query.casefold()))
+    slots = [value for question, value in _FACT_SLOTS if question.search(query)]
+    if not (identifiers or titles or slots):
+        return None
+
+    def admits(row):
+        # Tags can help find candidates, but are not evidence of an answer.
+        text = (row["content"] + "\n" + row["summary"]).casefold()
+        return (identifiers.issubset(_IDENTIFIER.findall(text))
+                and (not titles or bool(titles & work_titles(text)))
+                and _supports_requested_fact(text, slots))
+
+    return admits
+
+
+def candidates(conn, query: str, cfg: dict, limit: int = 200, *,
+               scope_ids: set[int] | None = None, trace: dict | None = None) -> dict[int, float]:
+    if trace is None:
+        trace = {}
+    policy = (cfg.get("memory") or {}).get("retrieval_policy", "hybrid")
+    if policy not in ("lexical", "adaptive", "hybrid"):
+        policy = "hybrid"
+    trace.update(policy=policy, route="none", lexical_candidates=0, semantic_candidates=0)
+    if scope_ids is not None and not scope_ids:
+        return {}
     focus, titles = _focus(query), work_titles(query)
     if not titles and not (_CJK.search(focus) or _WORDS.search(focus)):
         return {}
     terms = _terms(focus)
-    eligible = [(r, score) for r in _lexical_rows(conn, focus, terms, titles, limit)
-                if (score := _evidence(r, focus, terms, titles)) > 0]
+    rows = _lexical_rows(conn, focus, terms, titles, limit, scope_ids)
+    admission = _adaptive_admission(query, titles) if policy == "adaptive" else None
+    eligible = [(r, score) for r in rows
+                if (admission is None or admission(r)) and (score := _evidence(r, focus, terms, titles)) > 0]
     best = min((r["distance"] for r, _ in eligible), default=0.0)
     # BM25 only orders evidence-backed hits; document length should not dominate close matches.
     scores = {r["id"]: strength * (0.94 + 0.06 * (r["distance"] / best if best < 0 else 1.0))
               for r, strength in eligible}
+    trace.update(route="lexical", lexical_candidates=len(scores))
+    if policy == "lexical":
+        return scores
+    if policy == "adaptive" and len(eligible) == 1 and len(rows) < limit and not titles \
+            and _plain_literal(query, focus, eligible[0][0]):
+        trace["reason"] = "unambiguous_literal"
+        return scores
     try:
-        sims = semantic.search(conn, query, cfg)
+        if policy == "adaptive":
+            active = semantic.active(cfg)
+            if not active or active[0] not in ("small", "m3"):
+                trace["reason"] = "local_semantic_unavailable"
+                return scores
+        trace["route"] = "hybrid"
+        scope = {"scope_ids": scope_ids} if scope_ids is not None else {}
+        if policy == "adaptive":
+            scope["local_only"] = True
+            scope["cache_matrix"] = True
+        sims = semantic.search(conn, query, cfg, **scope)
         if sims:
             active = semantic.active(cfg)
             floor = semantic.min_sim(cfg, active[0] if active else "small")
             sims = {sid: sim for sid, sim in sims.items() if math.isfinite(sim)
                     and (sid in scores or sim >= min(1.0, floor + _VECTOR_MARGIN))}
+            if admission is not None and sims:
+                evidence = conn.execute(
+                    "SELECT id, content, summary FROM stars WHERE deleted_at IS NULL AND fused_into IS NULL "
+                    f"AND id IN ({','.join('?' * len(sims))})", tuple(sims)
+                )
+                allowed = {row["id"] for row in evidence if admission(row)}
+                trace["semantic_rejected_by_evidence"] = len(sims) - len(allowed)
+                sims = {sid: sim for sid, sim in sims.items() if sid in allowed}
+            trace["semantic_candidates"] = len(sims)
             for sid, score in semantic.relevance(sims, cfg).items():
                 scores[sid] = max(scores.get(sid, 0.0), score)
     except Exception:
-        pass
+        trace.update(route="lexical", reason="semantic_error")
     return scores

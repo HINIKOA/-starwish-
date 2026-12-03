@@ -18,6 +18,7 @@ from collections import Counter
 from . import config, semantic
 from . import db as _db
 from .db import fts_query, get_conn, log_event, tok_string
+from .snapshot_guard import soul_guard
 
 _lock = threading.Lock()
 _SYNTHETIC_OWNER = re.compile(r"主人(?!公)|真实用户")
@@ -164,6 +165,7 @@ def inherited_category(rows) -> tuple[str, str]:
     return major, minors.most_common(1)[0][0] if minors else ""
 
 
+@soul_guard()
 def fuse(ids: list[int], use_llm: bool = True, cfg: dict | None = None, chat=None,
          *, keep_categories: bool = False) -> dict:
     """把几颗星融合成一颗新星。返回新星。"""
@@ -172,11 +174,19 @@ def fuse(ids: list[int], use_llm: bool = True, cfg: dict | None = None, chat=Non
     ids = sorted({int(i) for i in ids})
     if len(ids) < 2:
         raise ValueError("至少要两颗星才能融合")
+    member_sql = f"SELECT * FROM stars WHERE id IN ({','.join('?' * len(ids))}) ORDER BY id"
+    edit_fields = ("id", "content", "summary", "updated_at", "deleted_at", "fused_into", "tags",
+                   "source", "session", "fused_from", "generation", "created_at", "cat_major", "cat_minor", "importance")
+
+    def versions(members):
+        return [tuple(row[field] for field in edit_fields) for row in members]
+
     with _lock:
         with get_conn() as c:
-            rows = c.execute(f"SELECT * FROM stars WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
+            rows = c.execute(member_sql, ids).fetchall()
             if len(rows) != len(ids) or any(r["deleted_at"] or r["fused_into"] for r in rows):
                 raise ValueError("有的星已经被隐藏或融合过了")
+            watched = versions(rows)
             scope = os.environ.get("STARWISH_WATCH_CODEX_ONLY_SESSION")
             if scope is not None:
                 origins: dict[int, str | None] = {}
@@ -224,6 +234,12 @@ def fuse(ids: list[int], use_llm: bool = True, cfg: dict | None = None, chat=Non
         now = time.time()
         gen = max(int(r["generation"] or 0) for r in rows) + 1
         with get_conn() as c:
+            # Lock writers before rechecking, not while the model is responding.
+            c.execute("BEGIN IMMEDIATE")
+            rows = c.execute(member_sql, ids).fetchall()
+            if versions(rows) != watched or (scope is not None and
+                    any(st.watch_origin(c, row, {}) != scope for row in rows)):
+                raise ValueError("有的星在融合期间已变化，请重试")
             cur = c.execute(
                 "INSERT INTO stars(content, summary, tags, created_at, updated_at, last_recalled_at, recall_count, importance, boost,"
                 " source, session, hash, generation, fused_from, cat_major, cat_minor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -246,6 +262,7 @@ def fuse(ids: list[int], use_llm: bool = True, cfg: dict | None = None, chat=Non
         return {**out, "by_llm": by_llm}
 
 
+@soul_guard()
 def unfuse(sid: int) -> dict:
     """拆开一颗融合星：成员还原，融合星隐藏（不删除）。"""
     from . import stars as st

@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 _TEXT_TYPES = (None, "text", "input_text", "output_text")
+_HIDDEN_TYPES = ("reasoning", "thinking", "redacted_thinking", "analysis")
+_HIDDEN_KEYS = ("reasoning", "thinking", "signature")
 
 
 def _text_block(value) -> str:
@@ -29,15 +31,23 @@ def message_text(content) -> str:
     return _text_block(content)
 
 
+def _object_parts(value: dict, depth: int) -> Iterator[str]:
+    if value.get("type") in _HIDDEN_TYPES:
+        return
+    for key, child in value.items():
+        if key in _HIDDEN_KEYS:
+            continue
+        if key in ("text", "content", "message") and isinstance(child, str):
+            yield child
+        else:
+            yield from _parts(child, depth - 1)
+
+
 def _parts(value, depth: int) -> Iterator[str]:
     if depth < 0:
         return
     if isinstance(value, dict):
-        for key, child in value.items():
-            if key in ("text", "content", "message") and isinstance(child, str):
-                yield child
-            elif key not in ("reasoning", "thinking", "signature"):
-                yield from _parts(child, depth - 1)
+        yield from _object_parts(value, depth)
     elif isinstance(value, list):
         for child in value:
             yield from _parts(child, depth - 1)

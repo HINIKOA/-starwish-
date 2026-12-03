@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .fuzzy import fuzzy_find_and_replace
 from .skill_format import SkillError, validate_content
@@ -11,19 +11,31 @@ MAX_FILE = 1_048_576
 SUBDIRS = {"references", "templates", "scripts", "assets"}
 
 
-def safe_target(directory: Path, file_path: str | None) -> Path:
-    path = (file_path or "").replace("\\", "/").strip("/")
-    parts = Path(path).parts
-    if not parts or ".." in parts:
-        raise SkillError("路径不合法（不允许 ..）")
+def _relative_parts(file_path: str | None) -> tuple[str, ...]:
+    path = PurePosixPath((file_path or "").replace("\\", "/"))
+    if path.is_absolute() or not path.parts or ".." in path.parts:
+        raise SkillError("路径必须为非空的相对路径（不允许 ..）")
+    if any(":" in part or "\x00" in part or PureWindowsPath(part).is_reserved() for part in path.parts):
+        raise SkillError("路径包含不可用的文件名")
+    return path.parts
+
+
+def _check_location(parts: tuple[str, ...]) -> None:
     if parts == ("SKILL.md",):
-        return directory / "SKILL.md"
+        return
     if parts[0] not in SUBDIRS or len(parts) < 2:
         raise SkillError(f"辅助文件必须放在 {', '.join(sorted(SUBDIRS))} 之一下面，例如 references/notes.md")
-    root = directory.resolve()
-    target = (root / path).resolve()
-    if not target.is_relative_to(root) or target == root:
-        raise SkillError("路径越界")
+
+
+def safe_target(directory: Path, file_path: str | None) -> Path:
+    parts = _relative_parts(file_path)
+    _check_location(parts)
+    target = directory.resolve().joinpath(*parts)
+    try:
+        if target.resolve() != target:
+            raise SkillError("技能文件路径不能经过链接或重定向")
+    except (OSError, RuntimeError) as exc:
+        raise SkillError("无法验证技能文件路径") from exc
     return target
 
 
@@ -60,7 +72,7 @@ class FileEdit:
         if op["action"] == "edit" or (content and not old_string):
             text = content or ""
             validate_content(text)
-            return cls(directory / "SKILL.md", text, "SKILL.md", "rewrite")
+            return cls(safe_target(directory, "SKILL.md"), text, "SKILL.md", "rewrite")
         return cls._replace(directory, op)
 
     @classmethod

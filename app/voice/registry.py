@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .. import config
 from ..db import log_event
+from ..snapshot_guard import soul_guard
 
 _lock = threading.RLock()
 OWNER_ID = "owner"
@@ -62,6 +63,7 @@ def _lib_path() -> Path:
     return voices_dir() / "library.json"
 
 
+@soul_guard()
 def load_library() -> dict:
     p = _lib_path()
     if p.exists():
@@ -72,6 +74,7 @@ def load_library() -> dict:
     return {"titles": {}, "owner": None}
 
 
+@soul_guard()
 def save_library(lib: dict) -> None:
     with _lock:
         p = _lib_path()
@@ -90,6 +93,7 @@ def library_public() -> dict:
     return {"titles": titles, "owner": {"enrolled": True, "enrolled_at": o.get("enrolled_at"), "seconds": o.get("seconds")} if o else {"enrolled": False}}
 
 
+@soul_guard()
 def library_delete(key: str) -> bool:
     lib = load_library()
     if key in lib.get("titles", {}):
@@ -100,6 +104,7 @@ def library_delete(key: str) -> bool:
     return False
 
 
+@soul_guard()
 def set_owner(emb: list[float], seconds: float) -> dict:
     lib = load_library()
     lib["owner"] = {"centroid": norm(emb), "seconds": round(seconds, 1), "enrolled_at": time.time()}
@@ -108,6 +113,7 @@ def set_owner(emb: list[float], seconds: float) -> dict:
     return library_public()["owner"]
 
 
+@soul_guard()
 def clear_owner() -> None:
     lib = load_library()
     lib["owner"] = None
@@ -138,6 +144,7 @@ class Registry:
             return False
 
     @classmethod
+    @soul_guard()
     def load(cls, sid: str, title: str = "", use_library: bool = True) -> "Registry":
         p = cls.path(sid)
         if p.exists():
@@ -149,6 +156,7 @@ class Registry:
         r.save()
         return r
 
+    @soul_guard()
     def save(self) -> None:
         with _lock:
             p = self.path(self.sid)
@@ -442,6 +450,7 @@ class Registry:
         return {"sid": self.sid, "title": self.d.get("title"), "series": self.d.get("series"), "speakers": sp,
                 "merges": self.d["merges"][-20:], "chunks": self.d["chunks"]}
 
+    @soul_guard()
     def save_to_library(self) -> int:
         """把这一场确认了名字的人存进声纹库（按系列）。返回存了几个人。"""
         named = [s for s in self.active() if s.get("name_status") == "confirmed" and s.get("name") and not s.get("owner")]

@@ -256,7 +256,8 @@ def main():
     st = (ROOT / "web" / "settings.js").read_text("utf-8")
     check("对话抽屉标题栏有思考等级下拉", 'id="chatEffort"' in js and "agent_effort" in js)
     check("对话抽屉从独立状态接口显示模型", 'id="chatModel"' in js and '"/api/agent/status"' in js)
-    check("设置 → 默认模型 有「思考等级」卡片", "function effortCard" in st and 'sel("llm.agent_effort"' in st)
+    check("默认模型行内显示档位，向量行没有档位", 'r === "embed" ? ""' in st
+          and "data-effort-role" in st and "function effortCard" not in st)
     check("前后端档位一致", all(f'["{k}"' in st for k in upstream.EFFORTS))
 
     print(f"\n思考等级结果：{len(PASS)}/{len(PASS) + len(FAIL)} 通过")

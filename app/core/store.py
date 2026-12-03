@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
-import os
+import logging
 import threading
+from contextlib import contextmanager
 
 from .. import config
 from ..db import estimate_tokens
+from ..file_mutex import file_mutex
+from ..snapshot_guard import soul_guard
 
 SECTIONS = {
     "identity": "AI身份与名字",
@@ -21,8 +24,17 @@ _ALIASES.update({
     "喜好": "preferences", "偏好": "preferences", "爱好": "preferences", "pref": "preferences", "prefs": "preferences",
 })
 
-# 进程内写锁（MCP 与网页服务是两个进程时，以 core.json 原子替换保证文件完整）
-WRITE_LOCK = threading.RLock()
+_write_lock = threading.RLock()
+
+
+@contextmanager
+def write_lock():
+    with soul_guard(), _write_lock, file_mutex(config.CORE_JSON.with_suffix(".lock")):
+        yield
+
+
+class CoreCorruptError(ValueError):
+    pass
 
 
 class CoreLockedError(Exception):
@@ -55,21 +67,37 @@ def default_core() -> dict:
 
 
 def load_core() -> dict:
+    with write_lock():
+        from .proposals import recover_pending_decisions
+        recover_pending_decisions()
+        return _load_core()
+
+
+def _load_core(*, require_existing: bool = False) -> dict:
     config.ensure_dirs()
     if not config.CORE_JSON.exists():
-        core = default_core()
-        write_core(core)
-        return core
+        if require_existing:
+            raise CoreCorruptError("待恢复提案缺少正在使用的核心记忆文件")
+        with write_lock():
+            if not config.CORE_JSON.exists():
+                core = default_core()
+                write_core(core)
+                return core
     try:
         core = json.loads(config.CORE_JSON.read_text("utf-8"))
-    except Exception:
-        core = default_core()
+        sections = core.get("sections", {})
+        rev = int(core.get("rev") or 0)
+        values = {key: (sections.get(key) or {}).get("content", "") for key in SECTIONS}
+        if not all(isinstance(value, str) for value in values.values()):
+            raise TypeError("core section content must be text")
+    except (UnicodeError, ValueError, TypeError, AttributeError) as exc:
+        raise CoreCorruptError("核心记忆文件损坏，已保留原文件，请从备份恢复") from exc
     base = default_core()
     base.update({k: v for k, v in core.items() if k != "sections"})
     base["version"] = 2
-    base["rev"] = int(core.get("rev") or 0)
+    base["rev"] = rev
     for k in SECTIONS:  # 严格只有三段
-        base["sections"][k]["content"] = (core.get("sections", {}).get(k, {}) or {}).get("content", "")
+        base["sections"][k]["content"] = values[k]
     return base
 
 
@@ -87,10 +115,16 @@ def render_md(core: dict) -> str:
 
 
 def write_core(core: dict) -> None:
-    tmp = config.CORE_JSON.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(core, ensure_ascii=False, indent=2), "utf-8")
-    os.replace(tmp, config.CORE_JSON)
-    config.CORE_MD.write_text(render_md(core), "utf-8")
+    with write_lock():
+        config._atomic_write_json(config.CORE_JSON, core)
+        try:
+            write_core_mirror(core)
+        except OSError as exc:
+            logging.getLogger(__name__).warning("Core mirror update failed: %s", exc)
+
+
+def write_core_mirror(core: dict) -> None:
+    config._atomic_write_text(config.CORE_MD, render_md(core))
 
 
 def core_text(core: dict | None = None) -> str:

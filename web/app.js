@@ -1,8 +1,8 @@
 // 星愿 StarWish —— 记忆星图面板（无需构建，原生 ES Module + three.js）
 // 设计灵感来自 dsh-xingxi（作者 Yuuyuko-uu）：越新的星越亮，老星只是变暗、不会消失。
 
-import { initSettings, toggleSettings } from "./settings.js?v=source-world-1";
-import { initDrawers } from "./drawers.js?v=chat-fit-1";
+import { initSettings, toggleSettings } from "./settings.js?v=eye-shared-vision-1";
+import { initDrawers } from "./drawers.js?v=chat-dock-1";
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -39,17 +39,24 @@ async function safe(fn) { try { return await fn(); } catch (e) { toast(e.message
 function initMcpStatus() {
   const button = $("#mcpStatusButton"), drawer = $("#mcpStatusDrawer");
   const summary = $("#mcpStatusSummary"), sessions = $("#mcpSessions");
+  const watchSummary = $("#mcpWatchSummary");
+  let mcpLabel = "检查中";
+  let watchLabel = "";
+  let lastWatchCheck = -Infinity;
+  const setText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+  const renderButton = () => setText(button.querySelector("span"), [`MCP · ${mcpLabel}`, watchLabel].filter(Boolean).join(" ／ "));
   let lastMarkup = "";
   const setOpen = (open, restoreFocus = false) => {
     button.setAttribute("aria-expanded", open);
     drawer.classList.toggle("hidden", !open);
-    if (open) poll();
+    if (open) { poll(); pollWatch(true); }
     else if (restoreFocus) button.focus();
   };
   function render(state, label, detail, clients = []) {
     button.dataset.state = state;
-    button.querySelector("span").textContent = `MCP · ${label}`;
-    if (summary.textContent !== detail) summary.textContent = detail;
+    mcpLabel = label;
+    renderButton();
+    setText(summary, detail);
     const markup = clients.map(({ name, connected }) => `<li><i class="mcp-dot" data-state="${connected ? "connected" : "partial"}" aria-hidden="true"></i><div><b>${esc(name)}</b></div><span>${connected ? "已接通" : "握手中"}</span></li>`).join("");
     if (markup !== lastMarkup) {
       sessions.innerHTML = markup;
@@ -76,11 +83,31 @@ function initMcpStatus() {
       const clients = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
       const state = connected ? "connected" : pending ? "partial" : "disconnected";
       const label = connected ? "已接通" : pending ? "握手中" : "未接通";
-      const detail = connected ? "客户端可以调用星愿的 MCP 工具。" : pending ? "正在等待客户端完成握手。" : "目前没有客户端连接。";
+      const detail = connected ? "有客户端接通了当前星愿实例的 MCP。" : pending ? "当前星愿实例正在等待客户端完成 MCP 握手。" : "当前星愿实例没有 MCP 客户端接通。";
       render(state, label, detail, clients);
     } catch {
       render("unknown", "状态未知", "无法读取连接状态，请在运行星愿的电脑上打开面板。");
     } finally { polling = false; }
+  }
+  let watching = false;
+  async function pollWatch(force = false) {
+    if (watching || (!force && performance.now() - lastWatchCheck < 10000)) return;
+    watching = true;
+    try {
+      const { enabled, llm_ready: llmReady, status } = await api("/api/watch/status", { signal: AbortSignal.timeout(4000) });
+      if (!enabled) watchLabel = "监控已关闭";
+      else if (!status.running) watchLabel = "监控未运行";
+      else if (!llmReady) watchLabel = "监控等待模型";
+      else watchLabel = "监控运行中";
+      setText(watchSummary, `对话${watchLabel}。运行状态不代表每轮都成功保存。`);
+    } catch {
+      watchLabel = "监控状态未知";
+      setText(watchSummary, "暂时无法读取对话监控状态。");
+    } finally {
+      lastWatchCheck = performance.now();
+      watching = false;
+      renderButton();
+    }
   }
   button.onclick = () => setOpen(drawer.classList.contains("hidden"));
   $("#mcpStatusClose").onclick = () => setOpen(false, true);
@@ -91,9 +118,10 @@ function initMcpStatus() {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !drawer.classList.contains("hidden")) setOpen(false, true);
   });
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
-  setInterval(() => { if (!document.hidden) poll(); }, 3000);
-  poll();
+  const refresh = () => { if (!document.hidden) { poll(); pollWatch(); } };
+  document.addEventListener("visibilitychange", refresh);
+  setInterval(refresh, 3000);
+  refresh();
 }
 
 // ---------------- three.js 加载（本地优先，CDN 兜底） ----------------
@@ -336,7 +364,7 @@ function applyFilters() {
   br.needsUpdate = true; hi.needsUpdate = true;
 }
 
-// ---------------- 相机控制（拖拽旋转 / 滚轮缩放） ----------------
+// ---------------- 相机控制（左键旋转 / 中键平移 / 滚轮缩放） ----------------
 function syncCamera() {
   const { theta, phi, dist, target } = S.cam;
   S.camera.position.set(target[0] + dist * Math.sin(phi) * Math.cos(theta), target[1] + dist * Math.cos(phi), target[2] + dist * Math.sin(phi) * Math.sin(theta));
@@ -389,16 +417,24 @@ function bindControls(dom) {
     if (drag.button === 0 && drag.moved < 5 && e.target === dom) onClick(e);
     drag = null; S.orbiting = false; S.lastInteract = performance.now();
   });
-  dom.addEventListener("pointercancel", (e) => {
-    if (drag?.id === e.pointerId) { drag = null; S.orbiting = false; }
-  });
+  const cancelDrag = (e) => {
+    if (drag?.id === e.pointerId) {
+      drag = null; S.orbiting = false; S.lastInteract = performance.now();
+    }
+  };
+  dom.addEventListener("pointercancel", cancelDrag);
+  dom.addEventListener("lostpointercapture", cancelDrag);
   dom.addEventListener("auxclick", (e) => { if (e.button === 1) e.preventDefault(); });
   dom.addEventListener("pointermove", (e) => {
     if (drag?.id === e.pointerId) {
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       drag.moved += Math.abs(dx) + Math.abs(dy);
-      S.cam.theta -= dx * 0.005; S.cam.phi = Math.min(3.0, Math.max(0.15, S.cam.phi - dy * 0.005));
-      if (drag.anchor) keepCursorAnchor(drag.anchor);
+      if (drag.anchor) {
+        keepCursorAnchor({ ...drag.anchor, mouse: mouseNdc(e, dom) });
+      } else {
+        S.cam.theta -= dx * 0.005;
+        S.cam.phi = Math.min(3.0, Math.max(0.15, S.cam.phi - dy * 0.005));
+      }
       drag.x = e.clientX; drag.y = e.clientY; S.lastInteract = performance.now();
       $("#tooltip").classList.add("hidden");
     } else onHover(e);
@@ -619,15 +655,18 @@ async function loadMap() {
 async function loadStats() {
   const s = await api("/api/stats");
   const systems = S.galaxy?.systems || [];
+  const activeTokens = Number.isSafeInteger(s.active_memory_tokens)
+    ? s.active_memory_tokens.toLocaleString("zh-CN") + " tok" : null;
   const chips = [
     ["星球", s.total], ["恒星系", systems.length], ["行星系", systems.reduce((n, sys) => n + (sys.minors?.length || 0), 0)],
     ["今日新增", "+" + s.today], ["核心", s.core_tokens + " tok"], ["技能", (s.skills ? s.skills.total : 0)],
     ["每轮注入约", s.est_tokens_per_turn + " tok"],
+    ...(activeTokens === null ? [] : [["记忆约", activeTokens, "有效记忆正文总量的估算值，不含核心记忆、归档、已删除与已被融合的旧条目"]]),
     ["检索", (s.jieba ? "jieba" : "二元组") + (s.fts ? "+FTS5" : "") + (s.semantic ? "+语义·" + ({ small: "bge-small", m3: "BGE-M3", api: "Qwen3" }[s.semantic_model] || "") : "")],
   ];
   if (s.fused) chips.push(["融合星", s.fused]);
   if (s.deleted) chips.push(["已隐藏", s.deleted]);
-  $("#stats").innerHTML = chips.map(([k, v]) => `<span class="chip">${k} <b>${esc(v)}</b></span>`).join("");
+  $("#stats").innerHTML = chips.map(([k, v, hint]) => `<span class="chip"${hint ? ` title="${esc(hint)}"` : ""}>${k} <b>${esc(v)}</b></span>`).join("");
   const b = $("#propBadge");
   b.textContent = s.pending_proposals; b.classList.toggle("hidden", !s.pending_proposals);
 }
@@ -704,7 +743,7 @@ async function openStar(id, ownerToken = "") {
       <span>行星系</span><span>${esc(s.cat_minor || "—")}</span>
       ${s.generation ? `<span>进化</span><span>第 ${s.generation} 代融合星 · 由 ${s.fused_from.length} 颗相似记忆归纳而成</span>` : ""}
     </div>
-    ${s.members && s.members.length ? `<h3>融合前的记忆</h3>${s.members.map((m) => `<div class="card"><div class="meta">#${m.id} · ${fmtDay(m.created_at)}${m.generation ? ` · 第 ${m.generation} 代` : ""}</div>${esc(m.summary)}</div>`).join("")}
+    ${s.members && s.members.length ? `<h3>融合前的记忆</h3><div id="sSources">${s.members.map((m) => `<div class="card"><div class="meta">#${m.id} · ${fmtDay(m.created_at)}${m.generation ? ` · 第 ${m.generation} 代` : ""}</div>${esc(m.summary)}${del || s.fused_into ? "" : sourceControl(m.id)}</div>`).join("")}</div>
       <div class="row"><button id="sUnfuse">拆开还原</button></div>` : ""}
     <label>摘要（召回时只发送摘要，省 token）</label><input id="sSummary" value="${esc(s.summary)}">
     <label>全文</label><textarea id="sContent" rows="7">${esc(s.content)}</textarea>
@@ -720,6 +759,41 @@ async function openStar(id, ownerToken = "") {
     <div class="sub" style="margin-top:8px">星星永远不会被真正删除：隐藏只是打标记，所有改动都记在事件日志里。</div>
     ${s.raw ? `<h3>原始对话</h3><pre>${esc(s.raw)}</pre>` : ""}
   `);
+  if ($("#sSources")) $("#sSources").onclick = async (event) => {
+    const button = event.target.closest("button[data-source-id]");
+    if (!button || button.disabled) return;
+    const node = button.nextElementSibling;
+    if (node.dataset.loaded) {
+      node.classList.toggle("hidden");
+      button.setAttribute("aria-expanded", String(!node.classList.contains("hidden")));
+      return;
+    }
+    button.disabled = true;
+    const endpoint = `/api/recall/detail/${id}?evidence_id=${encodeURIComponent(button.dataset.sourceId)}`;
+    try {
+      let source;
+      try { source = await api(endpoint, { headers: ownerHeaders() }); }
+      catch (e) {
+        if (e.status !== 403 || ownerToken) throw e;
+        ownerToken = prompt("查看融合来源，请输入星愿主人令牌：") || "";
+        if (!ownerToken) return;
+        source = await api(endpoint, { headers: ownerHeaders() });
+      }
+      if (source.provenance?.evidence_id !== Number(button.dataset.sourceId)) {
+        throw new Error("来源详情与请求不符，请重启星愿后重试。");
+      }
+      const ref = source.provenance.archive;
+      const origin = ref.status === "verified" ? `已校验归档第 ${ref.start_line}–${ref.end_line} 行`
+        : ref.status === "unavailable" ? "归档不可读取或未通过校验" : "没有可校验的归档引用";
+      node.innerHTML = `<div class="meta">来源 · ${esc(origin)}</div><pre>${esc(source.raw || source.content)}</pre>
+        ${(source.provenance.member_ids || []).map(sourceControl).join("")}`;
+      node.dataset.loaded = "1";
+      node.classList.remove("hidden");
+      button.setAttribute("aria-expanded", "true");
+    } catch (e) {
+      toast(e.message, true);
+    } finally { button.disabled = false; }
+  };
   const act = (p, msg) => safe(async () => { await api(`/api/stars/${id}/${p}`, { method: "POST", headers: ownerHeaders() }); toast(msg); await refresh(); openStar(id, ownerToken); });
   $("#sSave").onclick = () => safe(async () => {
     await api("/api/stars/" + id, { method: "PATCH", headers: ownerHeaders(), body: { summary: $("#sSummary").value, content: $("#sContent").value, tags: $("#sTags").value, importance: +$("#sImp").value } });
@@ -730,6 +804,10 @@ async function openStar(id, ownerToken = "") {
   if ($("#sDel")) $("#sDel").onclick = () => confirm("隐藏这颗星？（可随时恢复）") && act("delete", "已隐藏");
   if ($("#sRestore")) $("#sRestore").onclick = () => act("restore", "已恢复");
   if ($("#sUnfuse")) $("#sUnfuse").onclick = () => confirm("把这颗融合星拆开，还原成原来的几颗？") && safe(async () => { await api(`/api/stars/${id}/unfuse`, { method: "POST" }); toast("已拆开还原"); closeDrawer(); await refresh(); });
+}
+
+function sourceControl(sid) {
+  return `<button type="button" data-source-id="${esc(sid)}" aria-expanded="false">查看来源 #${esc(sid)}</button><div class="hidden"></div>`;
 }
 
 // —— 核心记忆：独立模块页面 /core ——
@@ -1032,8 +1110,15 @@ async function panelEvents() {
   initDrawers({ api, toast, esc, safe, refresh });
   if (location.hash.startsWith("#settings")) toggleSettings(true, location.hash.slice(10));   // 例如 #settings/data/webdav
   const THREE = await loadThree();
-  if (THREE) { S.three = THREE; initScene(THREE); requestAnimationFrame(animate); }
-  else $("#noThree").classList.remove("hidden");
+  if (THREE) {
+    try { S.three = THREE; initScene(THREE); requestAnimationFrame(animate); }
+    catch (error) {
+      S.three = null;
+      console.warn("WebGL unavailable", error);
+      $("#noThree").textContent = "当前环境没有可用的 WebGL。统计、设置与其他功能仍可使用。";
+      $("#noThree").classList.remove("hidden");
+    }
+  } else $("#noThree").classList.remove("hidden");
   await refresh();
   setInterval(() => safe(loadStats), 30000);
   setInterval(() => { if (document.visibilityState === "visible" && $("#drawer").classList.contains("hidden")) safe(loadMap); }, 20000);  // 新记忆在使用中一颗颗长出来
