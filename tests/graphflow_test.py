@@ -311,7 +311,8 @@ class GraphFlowTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("git"), "Git is required")
     def test_snapshot_and_real_slicing(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / "repo"
+            # Match the canonical workspace passed by the public entry points on Windows.
+            root = Path(temp).resolve() / "repo"
             root.mkdir()
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             sources = {
