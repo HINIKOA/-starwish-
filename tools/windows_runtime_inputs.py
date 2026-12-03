@@ -29,8 +29,8 @@ def _verify_site(site: Path) -> None:
 
 def _probe(source: Path, site: Path, version: str) -> None:
     probe = (
-        "import platform, sys, pathlib; "
-        f"assert platform.python_version() == {version!r} and platform.machine().upper() == 'AMD64' "
+        "import platform, sys, sysconfig, pathlib; "
+        f"assert platform.python_version() == {version!r} and sysconfig.get_platform() == 'win-amd64' "
         "and sys.platform == 'win32' and sys.maxsize > 2**32; "
         "import fastapi, mcp, uvicorn, sqlite3, webview, onnxruntime, tokenizers, numpy, sherpa_onnx; "
         "site = pathlib.Path(sys.argv[1]); "
