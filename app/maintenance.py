@@ -11,8 +11,8 @@ import time
 from datetime import datetime
 from itertools import islice
 
-from . import archive, config, context, core, stars
-from .db import get_conn, log_event
+from . import archive, config, context, core, star_audit, stars
+from .db import get_conn
 from .snapshot_guard import soul_guard
 
 _run_lock = threading.Lock()
@@ -138,8 +138,7 @@ def _record_chunk(ref, messages, scope, extracted, proposals) -> tuple[int, int,
         events.append((kind, data))
 
     rel, start, _, _ = ref
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with star_audit.transaction() as conn:
         last = conn.execute("SELECT MAX(end_line) FROM archive_chunks WHERE archive_path=?", (rel,)).fetchone()[0]
         if last is not None and last > start:
             return None
@@ -156,8 +155,7 @@ def _record_chunk(ref, messages, scope, extracted, proposals) -> tuple[int, int,
                                  mode=cp.get("mode", "append"), conn=conn, emit=emit)
             proposed += 1
         conn.execute("INSERT INTO archive_chunks VALUES (?, ?, ?, ?)", ref)
-    for kind, data in events:
-        log_event(kind, **data)
+        star_audit.record_batch(conn, events)
     return added, merged, proposed
 
 
@@ -218,8 +216,10 @@ def consolidate(max_chunks: int = 20) -> dict:
                     chunks_done += bool(messages)
         res = {"ok": not errors, "added": added, "merged": merged, "proposals": proposals,
                "chunks": chunks_done, "errors": errors[:5]}
+        with star_audit.transaction() as conn:
+            operation = star_audit.record_event(conn, "consolidate", **res)
+        res = star_audit.finish(res, operation)
         config.update_state(last_consolidate={"t": time.time(), **res})
-        log_event("consolidate", **res)
         return res
     finally:
         _run_lock.release()

@@ -22,6 +22,7 @@ import httpx
 
 from .. import config
 from ..db import log_event
+from ..http_read import read_with_retry
 
 RELEASE_BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 CAMPLUS_COMMIT = "3b5eb92b942ace929e479b6987108d291438547f"
@@ -140,8 +141,8 @@ def _probe(url: str) -> float | None:
     start = time.perf_counter()
     try:
         with httpx.Client(follow_redirects=True, timeout=3, max_redirects=4) as client:
-            with client.stream("HEAD", url) as response:
-                return time.perf_counter() - start if 200 <= response.status_code < 300 else None
+            response = read_with_retry(lambda: client.head(url))
+            return time.perf_counter() - start if 200 <= response.status_code < 300 else None
     except (httpx.HTTPError, httpx.InvalidURL):
         return None
 
@@ -155,16 +156,20 @@ def probe_sources(urls: list[str]) -> list[tuple[str, float | None]]:
     return sorted(results, key=lambda item: float("inf") if item[1] is None else item[1])
 
 
-def _verified_payload(url: str, m: dict, name: str) -> bytes:
+def _read_model(url: str, size: int, name: str) -> bytes:
     buf = io.BytesIO()
     with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=120)) as response:
         response.raise_for_status()
         for chunk in response.iter_bytes(1 << 16):
             buf.write(chunk)
-            if buf.tell() > m["size"]:
+            if buf.tell() > size:
                 raise ValueError("模型下载大小超出预期")
             _job(name, done=buf.tell())
-    data = buf.getvalue()
+    return buf.getvalue()
+
+
+def _verified_payload(url: str, m: dict, name: str) -> bytes:
+    data = read_with_retry(lambda: _read_model(url, m["size"], name))
     # GitHub serves the tarball; the pinned mirrors serve the same ONNX bytes directly.
     if m.get("member") and data.startswith(b"BZh"):
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:bz2") as archive:

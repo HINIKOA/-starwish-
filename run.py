@@ -14,6 +14,8 @@ from app import config  # noqa: E402
 
 
 def main():
+    if sys.version_info < (3, 11):
+        raise SystemExit("源码运行需要 Python 3.11 或更新版本；Windows 便携版自带 Python。")
     if "--notify" in sys.argv:          # v0.11.0：客户端钩子
         from app.watch import notify
         sys.exit(notify.main(sys.argv[1:]))
@@ -34,7 +36,7 @@ def main():
 
     config.update_state(run_port=a.port)
 
-    uvicorn.run(app, host=a.host, port=a.port, log_level="info")
+    uvicorn.run(app, host=a.host, port=a.port, log_level="info", proxy_headers=False)
 
 
 if __name__ == "__main__":

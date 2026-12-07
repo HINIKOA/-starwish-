@@ -7,6 +7,8 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from ..durable_files import durable_replace
+
 log = logging.getLogger("starwish.evolve")
 
 
@@ -33,9 +35,11 @@ def atomic_write(path: Path, text: str | bytes, *, before_replace=None) -> None:
     try:
         with stream:
             stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
         if before_replace is not None:
             before_replace()
-        tmp.replace(path)
+        durable_replace(tmp, path)
     except BaseException:
         try:
             tmp.unlink(missing_ok=True)

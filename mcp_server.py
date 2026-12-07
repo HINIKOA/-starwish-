@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -15,8 +16,9 @@ from typing import Literal
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from app import __version__, config, core, evolve, graphflow, mcp_connections, stars  # noqa: E402
+from app import __version__, config, core, evolve, graphflow, http_access, mcp_connections, star_audit, stars  # noqa: E402
 from app.db import estimate_tokens, init_db  # noqa: E402
+from app.mcp_contract import ToolContract  # noqa: E402
 from app import graphflow_context as project_context  # noqa: E402
 from app import graphflow_read_receipts  # noqa: E402
 from app import graphflow_workspaces  # noqa: E402
@@ -80,7 +82,8 @@ def remember(content: str, summary: str = "", tags: list[str] | None = None, imp
     """把一条值得长期记住的信息存为一颗星。importance 1~5。近似重复会自动合并。"""
     r = stars.add_star(content, summary, tags or [], importance, source="mcp", merge_near=True, actor="mcp")
     state = "合并到已有" if r.get("merged") else ("已存在" if r.get("duplicate") else "已保存")
-    return f"{state} #{r['id']}：{r['summary']}"
+    pending = "（审计待补记，请勿重复提交）" if r.get("audit_pending") else ""
+    return f"{state} #{r['id']}：{r['summary']}{pending}"
 
 
 def propose_core_change(section: str, content: str, reason: str = "", mode: str = "append") -> str:
@@ -89,17 +92,22 @@ def propose_core_change(section: str, content: str, reason: str = "", mode: str 
     return f"已提交提案 #{p['id']}（{p['section_title']}），等待主人批准。"
 
 
-def _owner_ok(owner_instruction: str) -> bool:
-    return bool((owner_instruction or "").strip()) and bool((config.load_config().get("core") or {}).get("mcp_owner_edit", True))
+def _owner_ok(owner_instruction: str, owner_token: str) -> bool:
+    cfg = config.load_config().get("core") or {}
+    return (cfg.get("mcp_owner_edit") is True and bool((owner_instruction or "").strip())
+            and http_access.token_matches(owner_token, cfg.get("owner_token") or ""))
 
 
-def update_core(section: str, content: str, owner_instruction: str, mode: str = "replace") -> str:
+def update_core(section: str, content: str, owner_instruction: str, mode: str = "replace", owner_token: str = "") -> str:
     """按主人的明确指令修改核心记忆（section: identity / owner / preferences；mode: replace 替换整段 / append 追加一行）。
     owner_instruction 必须原样填写主人说的话（例如「记住，以后叫我天天」）；仅在主人明确要求时调用。
-    上锁或未授权时会自动转为提案。每次修改都记入永久日志，可撤销。"""
+    默认转为提案；显式开启 MCP 直接编辑且提供主人令牌时才授权修改。不要把令牌写入主人原话。"""
     m = mode if mode in ("replace", "append") else "replace"
-    res = core.owner_update({core.norm_section(section): (content, m)}, source="mcp",
-                            authorized=_owner_ok(owner_instruction), instruction=owner_instruction or "")
+    try:
+        res = core.owner_update({core.norm_section(section): (content, m)}, source="mcp",
+                                authorized=_owner_ok(owner_instruction, owner_token), instruction=owner_instruction or "")
+    except core.CoreEditPendingError as exc:
+        return str(exc)
     return core.commands._describe(res)
 
 
@@ -108,10 +116,10 @@ def core_history(limit: int = 5) -> str:
     return core.commands._fmt_history(int(limit or 5))
 
 
-def undo_core(owner_instruction: str) -> str:
+def undo_core(owner_instruction: str, owner_token: str = "") -> str:
     """撤销最近一次核心记忆修改。仅在主人明确要求撤销时调用，owner_instruction 填主人原话。"""
-    if not _owner_ok(owner_instruction):
-        return "只有主人明确要求时才能撤销（请在 owner_instruction 填写主人原话）。"
+    if not _owner_ok(owner_instruction, owner_token):
+        return "撤销需要主人令牌及明确授权，也可以在星愿面板撤销。"
     out = core.commands.execute({"op": "undo"}, source="mcp", authorized=True)
     return out["reply"]
 
@@ -473,7 +481,7 @@ SCHEMAS = {
     "recall_index": {"type": "object", "properties": {}},
     "recall": {"type": "object", "properties": {
         "query": {"type": "string", "description": "要回忆的内容/关键词"},
-        "budget_tokens": {"type": "integer", "default": 600, "description": "返回内容的 token 上限"}},
+        "budget_tokens": {"type": "integer", "minimum": 0, "maximum": 16000, "default": 600, "description": "返回内容的 token 上限"}},
         "required": ["query"]},
     "recall_detail": {"type": "object", "properties": {"star_id": {"type": "integer"}}, "required": ["star_id"]},
     "remember": {"type": "object", "properties": {
@@ -490,10 +498,13 @@ SCHEMAS = {
         "section": {"type": "string", "enum": ["identity", "owner", "preferences"]},
         "content": {"type": "string"},
         "owner_instruction": {"type": "string", "description": "主人的原话，必须原样填写"},
+        "owner_token": {"type": "string", "writeOnly": True, "maxLength": 1024},
         "mode": {"type": "string", "enum": ["replace", "append"], "default": "replace"}},
         "required": ["section", "content", "owner_instruction"]},
-    "core_history": {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}},
-    "undo_core": {"type": "object", "properties": {"owner_instruction": {"type": "string"}}, "required": ["owner_instruction"]},
+    "core_history": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 5}}},
+    "undo_core": {"type": "object", "properties": {"owner_instruction": {"type": "string"},
+                                                   "owner_token": {"type": "string", "writeOnly": True, "maxLength": 1024}},
+                  "required": ["owner_instruction"]},
     "skills_list": {"type": "object", "properties": {"query": {"type": "string"}}},
     "skill_view": {"type": "object", "properties": {"name": {"type": "string"}, "file_path": {"type": "string"}}, "required": ["name"]},
     "skill_manage": {"type": "object", "properties": {
@@ -512,9 +523,9 @@ SCHEMAS = {
 
 
 # ---------------- 极简 JSON-RPC stdio 实现（后备） ----------------
+TOOL_CONTRACT = ToolContract(TOOLS, SCHEMAS)
 
 def run_fallback(presence) -> None:
-    funcs = {f.__name__: f for f in TOOLS}
     try:
         sys.stdin.reconfigure(encoding="utf-8")
         sys.stdout.reconfigure(encoding="utf-8")
@@ -534,10 +545,16 @@ def run_fallback(presence) -> None:
         except Exception:
             send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             continue
-        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        if not isinstance(msg, dict):
+            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}})
+            continue
+        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params", {})
         if mid is None:  # 通知，无需回复
             if method == "notifications/initialized":
                 presence.observe(method)
+            continue
+        if not isinstance(params, dict):
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Invalid params"}})
             continue
         try:
             if method == "initialize":
@@ -549,14 +566,11 @@ def run_fallback(presence) -> None:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": [{"name": n, "description": (f.__doc__ or "").strip(), "inputSchema": SCHEMAS[n]}
-                                    for n, f in funcs.items()]}
+                result = {"tools": TOOL_CONTRACT.list_tools()}
             elif method == "tools/call":
                 name = params.get("name")
-                if name not in funcs:
-                    raise ValueError(f"未知工具：{name}")
                 try:
-                    text = funcs[name](**(params.get("arguments") or {}))
+                    text = TOOL_CONTRACT.call(name, params.get("arguments"))
                     result = {"content": [{"type": "text", "text": text}], "isError": False}
                 except Exception as e:
                     result = {"content": [{"type": "text", "text": f"出错：{e}"}], "isError": True}
@@ -570,28 +584,54 @@ def run_fallback(presence) -> None:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(e)}})
 
 
-def run_sdk(presence) -> bool:
-    server = None
-    try:
-        from mcp.server.mcpserver import MCPServer  # mcp 2.x
-
-        server = MCPServer("starwish", instructions=INSTRUCTIONS, version=__version__)
-    except Exception:
-        try:
-            from mcp.server.fastmcp import FastMCP  # mcp 1.x
-
-            server = FastMCP("starwish", instructions=INSTRUCTIONS)
-        except Exception:
-            return False
-    for f in TOOLS:
-        server.tool()(f)
+def _prepare_sdk():
     import anyio
     from anyio.abc import ObjectReceiveStream, ObjectSendStream
+    from mcp import types
+    from mcp.server.lowlevel import Server
     from mcp.server.stdio import stdio_server
     from mcp.types import JSONRPCError, JSONRPCResponse
 
+    async def list_tools():
+        return [types.Tool(**row) for row in TOOL_CONTRACT.list_tools()]
+
+    async def call_tool(name, arguments):
+        value = await anyio.to_thread.run_sync(TOOL_CONTRACT.call, name, arguments)
+        return [types.TextContent(type="text", text=value)]
+
+    if "on_call_tool" in inspect.signature(Server).parameters:  # MCP SDK 2.x
+        async def on_list_tools(ctx, params):
+            return types.ListToolsResult(tools=await list_tools())
+
+        async def on_call_tool(ctx, params):
+            try:
+                return types.CallToolResult(content=await call_tool(params.name, params.arguments))
+            except Exception as exc:
+                return types.CallToolResult(content=[types.TextContent(type="text", text=f"出错：{exc}")], isError=True)
+
+        low = Server("starwish", instructions=INSTRUCTIONS, version=__version__,
+                     on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+    else:  # MCP SDK 1.x
+        low = Server("starwish", instructions=INSTRUCTIONS, version=__version__)
+        low.list_tools()(list_tools)
+        decorator = low.call_tool
+        (decorator(validate_input=False) if "validate_input" in inspect.signature(decorator).parameters
+         else decorator())(call_tool)
+    return (low, low.create_initialization_options(), anyio, stdio_server,
+            ObjectReceiveStream, ObjectSendStream, JSONRPCError, JSONRPCResponse)
+
+
+def run_sdk(presence) -> bool:
+    try:
+        (low, options, anyio, stdio_server, ObjectReceiveStream, ObjectSendStream,
+         JSONRPCError, JSONRPCResponse) = _prepare_sdk()
+    except Exception as exc:
+        print(f"MCP SDK 初始化失败（{type(exc).__name__}），使用内置 stdio。", file=sys.stderr)
+        return False
+
     modern_requests = {}
     modern_connected = False
+    transport_started = False
 
     def payload_of(item):
         msg = getattr(item, "message", None)
@@ -639,17 +679,28 @@ def run_sdk(presence) -> bool:
             await self.stream.aclose()
 
     async def serve():
-        async with stdio_server() as (reader, writer):
-            low = server._lowlevel_server if hasattr(server, "_lowlevel_server") else server._mcp_server
-            await low.run(ObservedStream(reader), ObservedWriter(writer), low.create_initialization_options())
+        nonlocal transport_started
+        transport = stdio_server()
+        # Entering the SDK context can start reading ahead from stdin before any handshake.
+        transport_started = True
+        async with transport as (reader, writer):
+            await low.run(ObservedStream(reader), ObservedWriter(writer), options)
 
-    anyio.run(serve)
+    try:
+        anyio.run(serve)
+    except Exception as exc:
+        if not transport_started:
+            print(f"MCP SDK 启动失败（{type(exc).__name__}），使用内置 stdio。", file=sys.stderr)
+            return False
+        print(f"MCP SDK 连接已终止（{type(exc).__name__}），请重新连接。", file=sys.stderr)
+        raise SystemExit(1) from None
     return True
 
 
 def main():
     with mcp_connections.Presence() as presence:
         init_db()
+        star_audit.recover_pending()
         try:
             core.load_core()
         except core.CoreCorruptError as exc:

@@ -23,8 +23,8 @@ from . import guard
 from .skill_catalog import SkillCatalog
 from .skill_change_policy import ARCHIVE_ACTIONS, admit
 from .skill_edits import FileEdit, PatchMismatch, safe_target
-from .skill_format import SkillError, make_skill_md, normalize_newlines, parse_frontmatter, validate_content, validate_name
-from .skill_history import find_revision, history
+from .skill_format import SkillError, make_skill_md as make_skill_md, normalize_newlines, validate_content, validate_name
+from .skill_history import find_revision, history as history
 from .skill_pending import PendingQueue
 from .skill_snapshots import RestorePlan, SkillMoveConflict, move_skill, skill_move_target, snapshot as _snapshot
 from .skill_storage import atomic_write

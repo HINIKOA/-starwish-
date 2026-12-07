@@ -1,0 +1,14 @@
+StarWish license and attribution notice
+======================================
+
+StarWish is an independent Python implementation derived in its archive
+format and design from dsh-xingxi (https://github.com/Yuuyuko-uu/dsh-xingxi),
+by Yuuyuko-uu.
+
+The original Yuuyuko-uu Plugin License 1.1 is preserved in full and without
+modification in LICENSE-XINGXI.txt. Its terms apply to redistribution of
+covered upstream material and derivatives. See LICENSE-NOTICE.md for
+attribution, a description of the changes, and third-party notices.
+
+This notice does not grant additional rights to upstream or third-party
+material or replace any of the applicable license terms.

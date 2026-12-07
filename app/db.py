@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import sqlite3
 import threading
@@ -11,12 +12,14 @@ from contextlib import contextmanager
 from datetime import datetime
 
 from . import config
-from .events_io import append_event
+from .events_io import append_event, read_tail_events
+from .file_mutex import file_mutex
 from .snapshot_guard import soul_guard
 
 _init_lock = threading.Lock()
 _initialized_for: str | None = None
 FTS_OK = True
+STAR_CHANGED = "MAX(created_at, COALESCE(updated_at, 0), COALESCE(deleted_at, 0))"
 
 try:  # jieba 可选
     import jieba  # type: ignore
@@ -26,6 +29,16 @@ try:  # jieba 可选
 except Exception:  # pragma: no cover
     jieba = None
     HAS_JIEBA = False
+
+_STAR_AUDIT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS star_add_audit (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id TEXT NOT NULL UNIQUE,
+    star_id INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    attempted INTEGER NOT NULL DEFAULT 0
+);
+"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stars (
@@ -47,6 +60,7 @@ CREATE TABLE IF NOT EXISTS stars (
 );
 CREATE INDEX IF NOT EXISTS idx_stars_created ON stars(created_at);
 CREATE INDEX IF NOT EXISTS idx_stars_hash ON stars(hash);
+""" + _STAR_AUDIT_SCHEMA + """
 CREATE TABLE IF NOT EXISTS proposals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     section TEXT NOT NULL,
@@ -85,9 +99,88 @@ CREATE TABLE IF NOT EXISTS star_archive_refs (
 def _connect(timeout: float = 30) -> sqlite3.Connection:
     conn = sqlite3.connect(str(config.DB_PATH), timeout=timeout, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
+    try:
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+def _database_busy(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", 0)
+    return (code & 0xff) in (5, 6) or str(exc).startswith(("database is locked", "database is busy"))
+
+
+def _enable_wal(conn: sqlite3.Connection, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+                if mode != "wal":
+                    raise sqlite3.OperationalError("当前数据目录不支持 SQLite WAL，请改用本地磁盘")
+            return
+        except sqlite3.OperationalError as exc:
+            remaining = deadline - time.monotonic()
+            if not _database_busy(exc) or remaining <= 0:
+                raise
+            time.sleep(min(0.05, remaining))
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> bool:
+    conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(stars)").fetchall()}
+    for col, ddl in (("fused_into", "INTEGER"), ("generation", "INTEGER NOT NULL DEFAULT 0"),
+                     ("fused_from", "TEXT NOT NULL DEFAULT ''"), ("cat_major", "TEXT NOT NULL DEFAULT ''"),
+                     ("cat_minor", "TEXT NOT NULL DEFAULT ''"), ("uid", "TEXT NOT NULL DEFAULT ''")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE stars ADD COLUMN {col} {ddl}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stars_fused ON stars(fused_into)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stars_cat ON stars(cat_major, cat_minor)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stars_uid ON stars(uid)")
+    pk = [r[1] for r in conn.execute("PRAGMA table_info(embeddings)").fetchall() if r[5]]
+    if pk == ["star_id"]:
+        conn.execute("ALTER TABLE embeddings RENAME TO embeddings_migrating")
+        conn.execute("CREATE TABLE embeddings (star_id INTEGER NOT NULL, model TEXT NOT NULL, vec BLOB NOT NULL, "
+                     "PRIMARY KEY (star_id, model))")
+        conn.execute("INSERT INTO embeddings SELECT star_id, model, vec FROM embeddings_migrating")
+        conn.execute("DROP TABLE embeddings_migrating")
+    # A previous nontransactional migration could have left the old table behind.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='embeddings_old'").fetchone():
+        conn.execute("INSERT OR IGNORE INTO embeddings SELECT star_id, model, vec FROM embeddings_old")
+        conn.execute("DROP TABLE embeddings_old")
+    _migrate_star_audit(conn)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_emb_model ON embeddings(model)")
+    fts = True
+    try:
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS stars_fts USING fts5(tok, tokenize='unicode61')")
+    except sqlite3.OperationalError as exc:
+        if "no such module: fts5" not in str(exc):
+            raise
+        fts = False
+    conn.commit()
+    return fts
+
+
+def _migrate_star_audit(conn: sqlite3.Connection) -> None:
+    unique_indexes = conn.execute("SELECT name FROM pragma_index_list('star_add_audit') WHERE [unique]=1").fetchall()
+    legacy = any(
+        [row[0] for row in conn.execute("SELECT name FROM pragma_index_info(?)", (name,))] == ["star_id"]
+        for (name,) in unique_indexes
+    )
+    if legacy:
+        high = conn.execute("SELECT MAX(seq) FROM sqlite_sequence WHERE name='star_add_audit'").fetchone()[0]
+        conn.execute("ALTER TABLE star_add_audit RENAME TO star_add_audit_legacy")
+        conn.execute(_STAR_AUDIT_SCHEMA)
+        conn.execute("""INSERT INTO star_add_audit(seq,operation_id,star_id,payload,attempted)
+                        SELECT seq,operation_id,star_id,payload,attempted FROM star_add_audit_legacy""")
+        conn.execute("DROP TABLE star_add_audit_legacy")
+        if high is not None:
+            conn.execute("""INSERT INTO sqlite_sequence(name,seq) SELECT 'star_add_audit', ?
+                            WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='star_add_audit')""", (high,))
+            conn.execute("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='star_add_audit'", (high,))
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_star_add_audit_star ON star_add_audit(star_id)")
 
 
 def _init_memory_tokens(conn: sqlite3.Connection) -> None:
@@ -168,39 +261,22 @@ def _init_db(*, force: bool = False, timeout: float = 30) -> None:
         if not force and _initialized_for == key and config.DB_PATH.exists():
             return
         config.ensure_dirs()
-        conn = _connect(timeout)
         try:
-            conn.executescript(SCHEMA)
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(stars)").fetchall()}
-            for col, ddl in (("fused_into", "INTEGER"), ("generation", "INTEGER NOT NULL DEFAULT 0"),
-                             ("fused_from", "TEXT NOT NULL DEFAULT ''"),
-                             ("cat_major", "TEXT NOT NULL DEFAULT ''"), ("cat_minor", "TEXT NOT NULL DEFAULT ''"),
-                             ("uid", "TEXT NOT NULL DEFAULT ''")):
-                if col not in cols:  # v0.6.0 星辰融合 / v0.11.0 星系分类（旧灵魂包自动升级）
-                    conn.execute(f"ALTER TABLE stars ADD COLUMN {col} {ddl}")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_stars_fused ON stars(fused_into)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_stars_cat ON stars(cat_major, cat_minor)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_stars_uid ON stars(uid)")
-            pk = [r[1] for r in conn.execute("PRAGMA table_info(embeddings)").fetchall() if r[5]]
-            if pk == ["star_id"]:  # v0.7.0：每颗星可以同时存多种向量模型（切换档位不丢旧向量）
-                conn.executescript(
-                    "ALTER TABLE embeddings RENAME TO embeddings_old;"
-                    "CREATE TABLE embeddings (star_id INTEGER NOT NULL, model TEXT NOT NULL, vec BLOB NOT NULL, PRIMARY KEY (star_id, model));"
-                    "INSERT OR IGNORE INTO embeddings SELECT star_id, model, vec FROM embeddings_old;"
-                    "DROP TABLE embeddings_old;")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_emb_model ON embeddings(model)")
-            try:
-                conn.execute(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS stars_fts USING fts5(tok, tokenize='unicode61')"
-                )
-                FTS_OK = True
-            except sqlite3.OperationalError:
-                FTS_OK = False
-            conn.commit()
-            _init_memory_tokens(conn)
-            _init_semantic_revision(conn)
-        finally:
-            conn.close()
+            with file_mutex(config.DB_PATH.with_suffix(".schema.lock"), timeout=timeout):
+                conn = _connect(timeout)
+                try:
+                    _enable_wal(conn, timeout)
+                    FTS_OK = _migrate_schema(conn)
+                    _init_memory_tokens(conn)
+                    _init_semantic_revision(conn)
+                finally:
+                    conn.close()
+        except TimeoutError as exc:
+            raise TimeoutError("数据目录正在被另一星愿进程升级，请稍后重试") from exc
+        except sqlite3.OperationalError as exc:
+            if _database_busy(exc):
+                raise RuntimeError("数据库仍被占用，未完成初始化，请稍后重试") from exc
+            raise
         _initialized_for = key
 
 
@@ -217,6 +293,16 @@ def get_conn(*, timeout: float = 30):
             raise
         finally:
             conn.close()
+
+
+def next_star_change(conn: sqlite3.Connection) -> float:
+    """Assign an exportable timestamp while holding the SQLite writer lock."""
+    latest = conn.execute(
+        f"SELECT MAX(changed) FROM (SELECT {STAR_CHANGED} AS changed FROM stars) WHERE changed < ?",
+        (math.inf,),
+    ).fetchone()[0]
+    now = time.time()
+    return now if latest is None or now > latest else math.nextafter(latest, math.inf)
 
 
 # ---------------- 分词 ----------------
@@ -296,6 +382,13 @@ def estimate_tokens(text: str) -> int:
 
 def active_memory_tokens(conn: sqlite3.Connection) -> int:
     """Start the stats snapshot and refresh only changed active bodies."""
+    if conn.in_transaction:
+        # A caller's read snapshot may not be upgradable and its writes must not be committed here.
+        clean = conn.execute("SELECT COALESCE(SUM(tokens), 0) FROM star_token_counts").fetchone()[0]
+        dirty = conn.execute(
+            "SELECT s.content FROM star_token_counts t JOIN stars s ON s.id=t.star_id WHERE t.tokens IS NULL"
+        )
+        return clean + sum(estimate_tokens(row[0]) for row in dirty)
     conn.execute("BEGIN")
     if conn.execute("SELECT 1 FROM star_token_counts WHERE tokens IS NULL LIMIT 1").fetchone():
         # Upgrade before reading dirty rows; another process may have refreshed them already.
@@ -311,23 +404,17 @@ def active_memory_tokens(conn: sqlite3.Connection) -> int:
 
 
 # ---------------- 事件日志（只追加，永久可追溯） ----------------
-def log_event(etype: str, **data) -> None:
-    config.ensure_dirs()
+def event_record(etype: str, **data) -> dict:
     rec = {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "t": time.time(), "type": etype}
     rec.update(data)
-    append_event(config.EVENTS_PATH, rec)
+    return rec
+
+
+def log_event(etype: str, **data) -> None:
+    config.ensure_dirs()
+    append_event(config.EVENTS_PATH, event_record(etype, **data))
 
 
 @soul_guard()
 def read_events(limit: int = 100) -> list[dict]:
-    if not config.EVENTS_PATH.exists():
-        return []
-    with open(config.EVENTS_PATH, "rb") as f:
-        lines = f.readlines()[-limit:]
-    out = []
-    for ln in reversed(lines):
-        try:
-            out.append(json.loads(ln))
-        except Exception:
-            pass
-    return out
+    return read_tail_events(config.EVENTS_PATH, limit)

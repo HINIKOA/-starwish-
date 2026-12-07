@@ -11,7 +11,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import config, graphflow, graphflow_edits
+from . import config, graphflow_edits
 from .graphflow import GraphFlowError
 
 ROLLBACK_TTL = 86400

@@ -206,7 +206,10 @@ def main():
         check("统计里报当前向量档位", c.get("/api/stats").json().get("semantic_model") == "small")
     js = (ROOT / "web" / "app.js").read_text("utf-8") + (ROOT / "web" / "settings.js").read_text("utf-8")
     check("设置页有「向量模型」一块：三档 + 一键部署 + 测试接口", all(k in js for k in ("向量模型（语义检索）", "① 内置 bge-small-zh", "② BGE-M3", "③ 接口", "一键部署 BGE-M3", "/api/embed/test")))
-    check("设置页有「视频交互模型」一块：引擎 / 帧模式 / 千问", all(k in js for k in ("视频交互模型（宇宙之眼）", "eye.engine", "frame_model", "eye.qwen_api_key")))
+    eye_js = (ROOT / "web" / "eye.js").read_text("utf-8")
+    check("设置页可选择视频引擎并前往宇宙之眼设置模型和帧模式",
+          all(k in js for k in ("视频交互模型（宇宙之眼）", "eye.engine", "/eye#settings"))
+          and all(k in eye_js for k in ("frame_model_ref", "frame_compose", "qwen_model_ref", "qwen_video_mode")))
     req = (ROOT / "requirements.txt").read_text("utf-8")
     check("requirements 里加了 onnxruntime / tokenizers / numpy", all(k in req for k in ("onnxruntime", "tokenizers", "numpy")))
 

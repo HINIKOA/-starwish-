@@ -47,6 +47,130 @@ class RecallQualityTest(unittest.TestCase):
             with self.subTest(query=q):
                 self.assertEqual(stars.recall(q, 180, bump=False)["items"][0]["id"], expected)
 
+    def test_fact_recall_rejects_the_wrong_field_and_subject_in_both_routes(self):
+        nominal = self.add("银湾影厅包场票票面是捌拾元，背面盖章。")
+        other = self.add("银湾影城包场票折后实付陆拾元。")
+        before_discount = self.add("银湾影厅包场票折前实付柒拾元，折后价格待确认。")
+        query = "银湾影厅包场票折后实付多少？"
+        with (patch.object(semantic, "active", return_value=("small", "fixture", "")),
+              patch.object(semantic, "min_sim", return_value=0.50),
+              patch.object(semantic, "search", return_value={nominal: 0.92, other: 0.90, before_discount: 0.88})):
+            result = stars.recall(query, 240)
+        self.assertEqual((result["items"], result["used_tokens"], result["text"]), ([], 0, ""))
+        self.assertEqual([stars.get_star(sid)["recall_count"] for sid in (nominal, other, before_discount)], [0, 0, 0])
+
+        paid = self.add("银湾影厅包场票折后实际支付了伍拾圆整。")
+        self.assertEqual([row["id"] for row in stars.recall(query, 240, bump=False)["items"]], [paid])
+
+    def test_fact_recall_checks_period_and_keeps_partial_answer(self):
+        self.add("青湾工坊本月纸墨支出：七十二。")
+        self.add("青湾工坊上月灯油支出：三十。")
+        question = "青湾工坊本月灯油支出是多少？"
+        self.assertEqual(stars.recall(question, 240, bump=False)["items"], [])
+
+        correct = self.add("青湾工坊本月灯油支出：二十八。")
+        query = "青湾工坊本月灯油支出是多少，退款手续费是多少？"
+        self.assertEqual([row["id"] for row in stars.recall(query, 240, bump=False)["items"]], [correct])
+
+        free = self.add("青湾工坊明确免收退款手续费。")
+        self.assertEqual({row["id"] for row in stars.recall(query, 240, bump=False)["items"]}, {correct, free})
+
+    def test_fact_recall_does_not_mistake_place_or_schedule_for_a_value(self):
+        self.add("莲溪车站退票窗口在东厅，工作日照常开放。")
+        self.add("莲溪车站售票窗口在下午六点关门。")
+        self.add("沉木巡检记录每月归档，巡检负责人尚未公布。")
+        self.add("沉木巡检负责人仍为空白。")
+        for query in ("莲溪车站退票窗口几点关门？", "沉木巡检负责人叫什么？"):
+            with self.subTest(query=query):
+                self.assertEqual(stars.recall(query, 240, bump=False)["items"], [])
+        closing = self.add("莲溪车站退票窗口下午五点半关门。")
+        lead = self.add("沉木巡检负责人是周宁。")
+        for query, expected in (("莲溪车站退票窗口几点关门？", closing), ("沉木巡检负责人叫什么？", lead)):
+            with self.subTest(query=query):
+                self.assertEqual([row["id"] for row in stars.recall(query, 240, bump=False)["items"]], [expected])
+
+    def test_fact_recall_requires_explicit_tax_total(self):
+        query = "星津采办本季度采购发票含税总额是多少？"
+        self.add("星津采办本季度采购发票金额是1500元，税额另核算。")
+        self.add("星津采办本季度采购发票不含税总额是1600元。")
+        self.add("星津采办本季度采购发票未含税金额：1630元。")
+        self.assertEqual(stars.recall(query, 240, bump=False)["items"], [])
+
+        total = self.add("星津采办本季度采购发票价税合计：1850元。")
+        self.assertEqual([row["id"] for row in stars.recall(query, 240, bump=False)["items"]], [total])
+
+    def test_fact_recall_accepts_equivalent_value_phrasing(self):
+        cases = (
+            ("锦泉茶楼雅间折后实付多少？", "锦泉茶楼雅间收条：优惠后交了八十八元。"),
+            ("呈丰码头东门服务窗口几点关门？", "呈丰码头东门服务窗口办公时间截止到17:40。"),
+            ("桔舟车站退票窗口几点关门？", "桔舟车站退票窗口关闭时间为夜里七点半。"),
+            ("藤雾书库的借阅回执要保存多久？", "藤雾书库的借阅回执留存期是十八个月。"),
+            ("从杉谷广场游客中心到公交站步行多久？", "杉谷广场游客中心到公交站走路要6分钟。"),
+        )
+        for question, text in cases:
+            with self.subTest(question=question):
+                sid = self.add(text)
+                self.assertEqual([r["id"] for r in stars.recall(question, 240, bump=False)["items"]], [sid])
+
+    def test_colloquial_replacement_cost_requires_the_service_and_document(self):
+        self.add("澄井艺术中心校园借阅证挂失费17元。")
+        self.add("澄井艺术中心访客证补办费26元。")
+        self.add("澄井艺术中心的入场票35元，校园借阅证补办须现场登记。")
+        questions = ("澄井艺术中心补一张校园借阅证得花几块钱？",
+                     "澄井艺术中心的校园借阅证补办要掏多少？")
+        for query in questions:
+            self.assertEqual(stars.recall(query, 240, bump=False)["items"], [])
+        fee = self.add("澄井艺术中心补领校园借阅证每本收费二十五元。")
+        for query in questions:
+            self.assertEqual([r["id"] for r in stars.recall(query, 240, bump=False)["items"]], [fee])
+
+    def test_colloquial_deposit_preserves_role_location_and_inherited_subject(self):
+        self.add("蘅沙剧园北厅排练间预留金300元。")
+        self.add("蘅沙剧园西厅排练间押金310元。")
+        self.add("蘅沙剧园西厅道具柜预留金320元。")
+        self.add("蘅沙剧园西厅排练间另行登记但北厅排练间预留金340元。")
+        self.add("流岩剧园西厅排练间预留金330元。")
+        ticket = self.add("蘅沙剧园入场票票面价80元。")
+        query = "蘅沙剧园西厅排练间预留金是好多钱？"
+        compound = "蘅沙剧园票面价多少，以及西厅排练间预留金是好多钱？"
+        self.assertEqual(stars.recall(query, 240, bump=False)["items"], [])
+        self.assertEqual([r["id"] for r in stars.recall(compound, 240, bump=False)["items"]], [ticket])
+        deposit = self.add("蘅沙剧园西厅排练间预留金需要交280元。")
+        self.assertEqual([r["id"] for r in stars.recall(query, 240, bump=False)["items"]], [deposit])
+        self.assertEqual({r["id"] for r in stars.recall(compound, 240, bump=False)["items"]}, {ticket, deposit})
+
+    def test_fact_recall_checks_date_object_window_and_event(self):
+        cases = (
+            ("溪弯诊所3月17日的挂号手续费是多少？",
+             "溪弯诊所3月16日的挂号手续费10元。", "溪弯诊所3月17号挂号手续费为18元。"),
+            ("林声化验室的取样记录要保存多久？",
+             "林声化验室的交接记录保存三年。", "林声化验室的取样记录留存两年。"),
+            ("新坝大厅东门领证窗口晚上几点关门？",
+             "新坝大厅西门领证窗口晚上七点关门。", "新坝大厅东门领证窗口前台截止至18:20。"),
+            ("青岚声学馆的机房噪声上限多少分贝？",
+             "青岚声学馆的内厅噪声上限45分贝。", "青岚声学馆机房限值60分贝。"),
+            ("微砾剧社这次停演要赔多少？",
+             "微砾剧社上次停演需要赔偿四十元。", "微砾剧社本次停演需赔二十元。"),
+        )
+        for question, decoy, answer in cases:
+            with self.subTest(question=question):
+                self.add(decoy)
+                self.assertEqual(stars.recall(question, 240, bump=False)["items"], [])
+                sid = self.add(answer)
+                self.assertEqual([r["id"] for r in stars.recall(question, 240, bump=False)["items"]], [sid])
+
+    def test_fact_recall_does_not_drop_gate_at_punctuation_or_weekend(self):
+        self.add("云径茶社票面标价为36元，退款手续费待定。")
+        self.add("云径茶厂超时费每小时5元。")
+        self.add("渔岸陶坊工作日活动每个小时收60元。")
+        self.add("朴沙站今年每月填表一次，去年巡检6次。")
+        for question in ("云径茶社超时费怎么收，以及退款手续费多少？",
+                         "渔岸陶坊周末活动每个小时收多少钱？", "朴沙站今年要巡检几次？"):
+            with self.subTest(question=question):
+                self.assertEqual(stars.recall(question, 240, bump=False)["items"], [])
+        count = self.add("朴沙站今年巡检4次。")
+        self.assertEqual([r["id"] for r in stars.recall("朴沙站今年要巡检几次？", 240, bump=False)["items"]], [count])
+
     def test_work_boundary_and_ambiguous_subject(self):
         main = self.add("《松汀邮局》约定：雨夜回执系蓝绳。")
         side = self.add("《松汀邮局外传》约定：雨夜回执系白绳。")
@@ -108,6 +232,61 @@ class RecallQualityTest(unittest.TestCase):
             self.assertEqual(r["items"], [])
             self.assertEqual(trace["reason"], "local_semantic_unavailable")
             vector.assert_not_called()
+
+    def test_structured_literal_uses_raw_evidence_without_vectors(self):
+        self.add("prefix: fan:pwm=170%/retry#04")
+        self.add("other status", tags=["70%/retry"])
+        right = self.add("Status: FAN:PWM=70%/RETRY#04")
+        version = self.add("deployment notes", summary="Release V0.12.8.")
+        self.add("Release v0.12.80 and v0.12.8.1")
+        self.add("Release v0.12.8-rc1")
+        cases = (
+            ("70%/retry", [right]),
+            ("fan:pwm=70%/retry#04", [right]),
+            ("fan:pwm=70%/retry#05", []),
+            ("v0.12.8", [version]),
+            ("v0.12", []),
+            ("retry=7", []),
+        )
+        with patch.object(semantic, "search") as vector:
+            for policy in ("hybrid", "adaptive"):
+                config.update_config({"memory": {"retrieval_policy": policy, "semantic": True}})
+                for query, expected in cases:
+                    with self.subTest(policy=policy, query=query):
+                        trace = {}
+                        result = stars.recall(query, 180, bump=False, limit_candidates=1, trace=trace)
+                        self.assertEqual([row["id"] for row in result["items"]], expected)
+                        self.assertEqual(trace["reason"], "structured_literal")
+                        self.assertEqual(trace["ranked_ids"], expected)
+            vector.assert_not_called()
+
+    def test_adaptive_structured_literal_respects_scope_and_active_rows_before_limit(self):
+        config.update_config({"memory": {"retrieval_policy": "adaptive"}})
+        spec = dict(source="watch:codex", session="target")
+        self.add("release v1.4.2", source="watch:codex", session="other")
+        removed = self.add("removed record v1.4.2", **spec)
+        fused = self.add("fused record v1.4.2", **spec)
+        parent = self.add("parent release note", **spec)
+        visible = self.add("published record v1.4.2", **spec)
+        with db.get_conn() as conn:
+            conn.execute("UPDATE stars SET deleted_at=1 WHERE id=?", (removed,))
+            conn.execute("UPDATE stars SET fused_into=? WHERE id=?", (parent, fused))
+        with (patch.dict(os.environ, {"STARWISH_WATCH_CODEX_ONLY_SESSION": "target"}),
+              patch.object(db, "FTS_OK", False)):
+            result = stars.recall("v1.4.2", 180, bump=False, limit_candidates=1)
+        self.assertEqual([row["id"] for row in result["items"]], [visible])
+
+    def test_adaptive_structured_literal_does_not_take_over_natural_questions(self):
+        config.update_config({"memory": {"retrieval_policy": "adaptive", "semantic": True}})
+        row = self.add("The control board alarm 70%/retry means a broken fan.")
+        with (patch.object(semantic, "active", return_value=("small", "fixture", "")),
+              patch.object(semantic, "min_sim", return_value=0.50),
+              patch.object(semantic, "search", return_value={row: 0.71}) as vector):
+            trace = {}
+            result = stars.recall("What triggers 70%/retry?", 180, bump=False, trace=trace)
+            self.assertEqual([item["id"] for item in result["items"]], [row])
+            self.assertEqual(trace["route"], "hybrid")
+            vector.assert_called_once()
 
     def test_adaptive_requires_exact_identifiers_and_fact_evidence_not_topic_similarity(self):
         config.update_config({"memory": {"retrieval_policy": "adaptive", "semantic": True}})

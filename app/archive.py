@@ -3,18 +3,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 from itertools import islice
 from pathlib import Path
 from uuid import uuid4
 
 from . import config
 from .db import log_event
+from .file_mutex import file_mutex
 from .snapshot_guard import soul_guard
 
-_lock = threading.Lock()
 
 
 def _content_text(content) -> str:
@@ -36,6 +35,8 @@ def append_messages(messages: list[dict], session: str = "", source: str = "api"
     """把一组消息追加到 archive/YYYY-MM-DD.jsonl，返回相对路径。"""
     config.ensure_dirs()
     day = day or datetime.now().strftime("%Y-%m-%d")
+    if date.fromisoformat(day).isoformat() != day:
+        raise ValueError("归档日期必须是 YYYY-MM-DD")
     path = config.ARCHIVE_DIR / f"{day}.jsonl"
     now = time.time()
     batch = uuid4().hex if not session else ""
@@ -48,9 +49,13 @@ def append_messages(messages: list[dict], session: str = "", source: str = "api"
                                  "role": m.get("role", "user"), "content": txt}, ensure_ascii=False))
     if not lines:
         return ""
-    with _lock:
-        with open(path, "a", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    with file_mutex(config.SOUL_DIR / ".archive.lock"), path.open("a+b") as f:
+        if f.seek(0, 2):
+            f.seek(-1, 2)
+            if f.read(1) != b"\n":
+                payload = b"\n" + payload
+        f.write(payload)
     rel = path.relative_to(config.SOUL_DIR).as_posix()
     log_event("archive_append", file=rel, n=len(lines), session=session, source=source)
     return rel
@@ -59,19 +64,21 @@ def append_messages(messages: list[dict], session: str = "", source: str = "api"
 @soul_guard()
 def append_raw_file(rel_path: str, text: str) -> str:
     """导入的原始文本（如星汐 原始对话/*.txt）存到 archive/imported/...；已存在且内容相同则跳过，不同则追加。"""
-    p = (config.ARCHIVE_DIR / "imported" / rel_path).resolve()
-    if config.ARCHIVE_DIR.resolve() not in p.parents:
+    imported = config.ARCHIVE_DIR.resolve() / "imported"
+    p = (imported / rel_path).resolve()
+    if imported not in p.parents:
         raise ValueError("非法路径")
     p.parent.mkdir(parents=True, exist_ok=True)
-    with _lock:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    with file_mutex(config.SOUL_DIR / ".archive.lock"):
         if p.exists():
             old = p.read_text("utf-8", errors="replace")
             if text in old:
                 return p.relative_to(config.SOUL_DIR).as_posix()
-            with open(p, "a", encoding="utf-8") as f:
-                f.write("\n" + text)
+            with p.open("ab") as f:
+                f.write(("\n" + text).encode("utf-8"))
         else:
-            p.write_text(text, "utf-8")
+            p.write_bytes(text.encode("utf-8"))
     rel = p.relative_to(config.SOUL_DIR).as_posix()
     log_event("archive_import", file=rel, chars=len(text))
     return rel

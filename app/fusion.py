@@ -15,7 +15,7 @@ import threading
 import time
 from collections import Counter
 
-from . import config, semantic
+from . import config, semantic, star_audit
 from . import db as _db
 from .db import fts_query, get_conn, log_event, tok_string
 from .snapshot_guard import soul_guard
@@ -233,9 +233,8 @@ def fuse(ids: list[int], use_llm: bool = True, cfg: dict | None = None, chat=Non
         tags = st._norm_tags(tags + auto_tags)
         now = time.time()
         gen = max(int(r["generation"] or 0) for r in rows) + 1
-        with get_conn() as c:
+        with star_audit.transaction() as c:
             # Lock writers before rechecking, not while the model is responding.
-            c.execute("BEGIN IMMEDIATE")
             rows = c.execute(member_sql, ids).fetchall()
             if versions(rows) != watched or (scope is not None and
                     any(st.watch_origin(c, row, {}) != scope for row in rows)):
@@ -257,26 +256,28 @@ def fuse(ids: list[int], use_llm: bool = True, cfg: dict | None = None, chat=Non
                 pass
             row = c.execute("SELECT * FROM stars WHERE id=?", (nid,)).fetchone()
             out = st.to_dict(row, cfg)
-        log_event("star_fuse", id=nid, members=ids, generation=gen, by_llm=by_llm, summary=summary, content=content,
-                  member_summaries=[r["summary"] for r in rows])
-        return {**out, "by_llm": by_llm}
+            operation = star_audit.record(c, "star_fuse", id=nid, members=ids, generation=gen, by_llm=by_llm,
+                                          summary=summary, content=content, member_summaries=[r["summary"] for r in rows])
+        return star_audit.finish({**out, "by_llm": by_llm}, operation)
 
 
 @soul_guard()
 def unfuse(sid: int) -> dict:
     """拆开一颗融合星：成员还原，融合星隐藏（不删除）。"""
     from . import stars as st
-    with _lock, get_conn() as c:
+    with _lock, star_audit.transaction() as c:
         r = c.execute("SELECT * FROM stars WHERE id=?", (sid,)).fetchone()
         if not r or not r["fused_from"]:
             raise ValueError("这颗星不是融合出来的")
         if r["deleted_at"]:
             raise ValueError("已经拆开过了")
         ids = json.loads(r["fused_from"])
-        c.execute(f"UPDATE stars SET fused_into=NULL WHERE id IN ({','.join('?' * len(ids))}) AND fused_into=?", (*ids, sid))
-        c.execute("UPDATE stars SET deleted_at=? WHERE id=?", (time.time(), sid))
-    log_event("star_unfuse", id=sid, members=ids)
-    return {"id": sid, "restored": ids, "stars": [st.get_star(i) for i in ids]}
+        stamp = _db.next_star_change(c)
+        c.execute(f"UPDATE stars SET fused_into=NULL, updated_at=? WHERE id IN ({','.join('?' * len(ids))}) AND fused_into=?",
+                  (stamp, *ids, sid))
+        c.execute("UPDATE stars SET deleted_at=?, updated_at=? WHERE id=?", (stamp, stamp, sid))
+        operation = star_audit.record(c, "star_unfuse", id=sid, members=ids)
+    return star_audit.finish({"id": sid, "restored": ids, "stars": [st.get_star(i) for i in ids]}, operation)
 
 
 def members(sid: int) -> list[dict]:

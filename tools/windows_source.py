@@ -13,7 +13,7 @@ else:
 
 
 APP_INPUTS = ("app", "web", "assets", "desktop.py", "run.py", "mcp_server.py", "requirements.txt",
-              "README.md", "CHANGELOG.md", "LICENSE-NOTICE.md", "LICENSE-XINGXI.txt", "项目说明.md", "使用说明书.md")
+              "README.md", "CHANGELOG.md", "LICENSE", "LICENSE-NOTICE.md", "LICENSE-XINGXI.txt", "项目说明.md", "使用说明书.md")
 PUBLIC_DOCS = frozenset({
     "graphflow-roadmap.md", "screenshot-core.png", "screenshot-drawers.png", "screenshot-eye.png",
     "screenshot-map-grown.png", "screenshot-map-start.png", "screenshot-settings-appearance.png",

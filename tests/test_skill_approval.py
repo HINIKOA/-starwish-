@@ -398,7 +398,8 @@ class SkillApprovalTest(unittest.TestCase):
         for body in ({"core": {"owner_token": ""}}, {"core": {"owner_token": "other"}},
                      {"evolve": {"approval": "auto"}}):
             self.assertEqual(self.client.put("/api/settings", json=body).status_code, 403)
-        self.assertEqual(self.client.put("/api/settings", json={"core": None}).status_code, 400)
+        self.assertEqual(self.client.put("/api/settings", json={"core": None}).status_code, 403)
+        self.assertEqual(self.client.put("/api/settings", headers=OWNER, json={"core": None}).status_code, 400)
         self.assertEqual(config.load_config()["core"]["owner_token"], TOKEN)
         self.assertEqual(config.load_config()["evolve"]["approval"], "always")
         response = self.client.put("/api/settings", headers=OWNER, json={"evolve": {"nudge_interval": 12}})

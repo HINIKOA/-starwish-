@@ -9,9 +9,9 @@ from ..db import log_event
 from . import codex_review_candidates as candidates
 from . import codex_review_model as model
 from . import codex_review_store as store
-from .codex_review_intake import authorized as _authorized, enabled as _enabled, ingest
+from .codex_review_intake import authorized as _authorized, enabled as _enabled, ingest as ingest
 from .codex_review_publication import Publication
-from .codex_review_recovery import acknowledge, recoveries, status
+from .codex_review_recovery import acknowledge as acknowledge, recoveries as recoveries, status as status
 
 _GUARD = threading.Lock()
 _claim = store.claim

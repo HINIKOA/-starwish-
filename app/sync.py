@@ -21,7 +21,7 @@ import zipfile
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote
 
 import requests
 
@@ -29,11 +29,13 @@ from . import config
 from .db import init_db, log_event
 from .snapshot_guard import soul_guard
 from .durable_files import durable_mkdir, durable_replace, sync_directory
+from .http_read import read_with_retry
 
 MAGIC = b"SSENC1"
 _JOURNAL = ".starwish-restore"
 _CLEANUP = ".starwish-restore-cleanup"
-_LOCAL_ONLY = {"mcp-connections"} | {
+_LOCAL_ONLY = {"mcp-connections", "soul.schema.lock", ".star-add-audit.lock", ".archive.lock",
+               ".cloud.lock", ".webdav.lock"} | {
     base + suffix for base in ("codex-compact.sqlite3", "graphflow-workspaces.sqlite3")
     for suffix in ("", "-wal", "-shm", "-journal")
 }
@@ -381,8 +383,12 @@ class WebDAV:
         return self.base + path + ("" if name else "/")
 
     def _req(self, method, url, **kw):
-        r = requests.request(method, url, auth=self.auth, timeout=kw.pop("timeout", 60), **kw)
-        return r
+        timeout = kw.pop("timeout", 60)
+
+        def send():
+            return requests.request(method, url, auth=self.auth, timeout=timeout, **kw)
+
+        return read_with_retry(send) if method in {"GET", "HEAD", "PROPFIND"} else send()
 
     def ensure_dir(self) -> None:
         parts = [p for p in self.dir.split("/") if p]

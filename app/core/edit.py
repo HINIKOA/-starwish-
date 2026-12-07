@@ -7,13 +7,14 @@
 """
 from __future__ import annotations
 
+import copy
 import re
 import time
 
-from ..db import log_event
+from ..db import event_record
 from . import history
 from .store import (SECTIONS, write_lock, ConfirmRequiredError, CoreLockedError, load_core, norm_section,
-                    sections_of, write_core)
+                    sections_of)
 
 # 来源渠道（写进日志，面板里按中文显示）
 SOURCE_TITLES = {
@@ -56,8 +57,11 @@ def apply_change(changes: dict, source: str, actor: str = "owner", note: str = "
                  instruction: str = "", respect_lock: bool = True, extra: dict | None = None) -> dict:
     """changes: {section: (content, mode)} 或 {section: content}（替换）。
     返回 {"applied": bool, "rev": int, "changed": [...], "core": {...}}"""
+    from .proposals import _commit_direct_edit
+
     with write_lock():
-        core = load_core()
+        original = load_core()
+        core = copy.deepcopy(original)
         if respect_lock and core.get("locked"):
             raise CoreLockedError("核心记忆已上锁，请先在面板「核心记忆」模块里解锁")
         before_all = sections_of(core)
@@ -78,10 +82,10 @@ def apply_change(changes: dict, source: str, actor: str = "owner", note: str = "
             return {"applied": False, "rev": core["rev"], "changed": [], "core": core, "reason": "内容没有变化"}
         core["rev"] = int(core.get("rev") or 0) + 1
         core["updated_at"] = time.time()
-        write_core(core)
-        log_event("core_change", rev=core["rev"], kind=kind, source=source, actor=actor, note=note or "",
-                  instruction=instruction or "", changed=changed, before=before, after=after,
-                  snapshot=sections_of(core), **(extra or {}))
+        event = event_record("core_change", rev=core["rev"], kind=kind, source=source, actor=actor,
+                             note=note or "", instruction=instruction or "", changed=changed,
+                             before=before, after=after, snapshot=sections_of(core), **(extra or {}))
+        _commit_direct_edit(original, core, event)
         return {"applied": True, "rev": core["rev"], "changed": changed, "core": core}
 
 
@@ -100,15 +104,28 @@ def set_section(section: str, content: str, confirm: bool, actor: str = "owner",
 def set_lock(locked: bool, confirm: bool, source: str = "panel", note: str = "") -> dict:
     if not confirm:
         raise ConfirmRequiredError("更改锁定状态需要 confirm=true")
+    from .proposals import _commit_direct_edit
+
     with write_lock():
-        core = load_core()
-        core["locked"] = bool(locked)
-        write_core(core)
-        log_event("core_lock", locked=bool(locked), rev=core["rev"], source=source, note=note or "")
+        previous = load_core()
+        core = {**previous, "locked": bool(locked)}
+        if core != previous:
+            event = event_record("core_lock", locked=core["locked"], rev=core["rev"], source=source, note=note or "")
+            _commit_direct_edit(previous, core, event, kind="direct_lock")
     return core
 
 
 # ---------------- 回滚 / 撤销 ----------------
+
+def _apply_history_change(target, label, *, rev, legacy_no, mode, source, note=""):
+    return apply_change(
+        {key: (value, "replace") for key, value in target.items()},
+        source="undo" if mode == "undo" else "rollback",
+        kind="undo" if mode == "undo" else "rollback",
+        note=note or (f"撤销 {label} 的修改" if mode == "undo" else f"回到 {label}"),
+        extra={"target_rev": rev, "target_legacy": legacy_no, "rollback_mode": mode, "via": source},
+    )
+
 
 @write_lock()
 def rollback(rev: int | None = None, confirm: bool = False, mode: str = "to", source: str = "panel",
@@ -129,27 +146,23 @@ def rollback(rev: int | None = None, confirm: bool = False, mode: str = "to", so
             target = dict(e["before"])
         else:
             target = dict(e["snapshot"] or e["after"])
-    res = apply_change({k: (v, "replace") for k, v in target.items()}, source="undo" if mode == "undo" else "rollback",
-                       kind="undo" if mode == "undo" else "rollback",
-                       note=note or (f"撤销 {label} 的修改" if mode == "undo" else f"回到 {label}"),
-                       extra={"target_rev": rev, "target_legacy": legacy_no, "rollback_mode": mode, "via": source})
-    return res
+    return _apply_history_change(target, label, rev=rev, legacy_no=legacy_no, mode=mode, source=source, note=note)
 
 
 @write_lock()
 def undo_last(source: str = "command") -> dict:
     """撤销最近一次还没被撤销过的修改。"""
-    entries = [x for x in history.all_entries() if x["kind"] != "lock" and x.get("changed")]
-    raw_undos = [e for e in history._iter_raw() if e.get("type") == "core_change" and e.get("kind") == "undo"]
-    undone = {e.get("target_rev") for e in raw_undos if e.get("target_rev") is not None}
-    undone_legacy = {e.get("target_legacy") for e in raw_undos if e.get("target_legacy") is not None}
+    entries = [x for x in history.all_entries() if x["kind"] != "lock"]
+    undos = [e for e in entries if e["kind"] == "undo"]
+    undone = {e["target_rev"] for e in undos if e.get("target_rev") is not None}
+    undone_legacy = {e["target_legacy"] for e in undos if e.get("target_legacy") is not None}
     for x in reversed(entries):
-        if x["kind"] == "undo" or (x.get("rev") is not None and x["rev"] in undone) \
+        if not x.get("changed") or x["kind"] == "undo" or (x.get("rev") is not None and x["rev"] in undone) \
                 or (x.get("legacy_no") is not None and x["legacy_no"] in undone_legacy):
             continue
-        if x.get("rev") is None:
-            return rollback(legacy_no=x["legacy_no"], confirm=True, mode="undo", source=source)
-        return rollback(rev=x["rev"], confirm=True, mode="undo", source=source)
+        rev, legacy_no = x.get("rev"), x.get("legacy_no")
+        label = f"r{rev}" if rev is not None else f"旧记录#{legacy_no}"
+        return _apply_history_change(x["before"], label, rev=rev, legacy_no=legacy_no, mode="undo", source=source)
     return {"applied": False, "rev": load_core()["rev"], "changed": [], "reason": "没有可以撤销的修改"}
 
 

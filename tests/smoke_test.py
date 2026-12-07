@@ -29,6 +29,8 @@ for _k in ("NO_PROXY", "no_proxy"):
 import httpx  # noqa: E402
 
 RESULTS: list[tuple[str, bool, str]] = []
+OWNER_TOKEN = "smoke-owner-token"
+PROXY_TOKEN = "smoke-proxy-token"
 
 
 def check(name, cond, detail=""):
@@ -206,12 +208,13 @@ def mcp_session(env, fallback: bool):
         prop = read_id(4)
         rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "update_core", "arguments": {
             "section": "preferences", "content": "MCP主人指令测试" + ("B" if fallback else "A"), "mode": "append",
-            "owner_instruction": "记住，我喜欢MCP测试"}}})
+            "owner_instruction": "记住，我喜欢MCP测试", "owner_token": OWNER_TOKEN}}})
         upd = read_id(5)
         rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "update_core", "arguments": {
             "section": "owner", "content": "没有主人原话的修改", "owner_instruction": ""}}})
         upd2 = read_id(6)
-        rpc({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "undo_core", "arguments": {"owner_instruction": "撤销刚才那条"}}})
+        rpc({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "undo_core", "arguments": {
+            "owner_instruction": "撤销刚才那条", "owner_token": OWNER_TOKEN}}})
         und = read_id(7)
         nm = "mcp-skill-" + ("b" if fallback else "a")
         rpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "skill_manage", "arguments": {
@@ -246,6 +249,7 @@ def main():
                                env=env, cwd=str(ROOT), stdout=output, stderr=subprocess.STDOUT)
     B = f"http://127.0.0.1:{port}"
     c = httpx.Client(base_url=B, timeout=60)
+    proxy = httpx.Client(base_url=B, timeout=60, headers={"Authorization": f"Bearer {PROXY_TOKEN}"})
     try:
         print("== 启动")
         check("服务器启动", wait_up(B + "/api/health"))
@@ -320,6 +324,9 @@ def main():
         print("== 导入：星汐档案")
         xf = tmp / "xingxi"
         make_xingxi(xf)
+        check("配置合成档案目录白名单", c.put("/api/settings", json={
+            "imports": {"allowed_roots": [str(xf)]},
+        }).status_code == 200)
         r = c.post("/api/import/path", json={"path": str(xf)})
         res = r.json()
         check("星汐导入成功", r.status_code == 200 and res["kind"] == "xingxi", r.text)
@@ -356,14 +363,15 @@ def main():
 
         print("== 设置与代理注入")
         r = c.put("/api/settings", json={"llm": {"base_url": f"http://127.0.0.1:{up_port}/v1", "api_key": "sk-test-1234567890",
-                                                 "model": "mock-model"}, "proxy": {"budget_tokens": 300}})
+                                                 "model": "mock-model"}, "proxy": {"budget_tokens": 300, "proxy_key": PROXY_TOKEN}})
         s = r.json()
         check("设置保存且 API Key 掩码显示", r.status_code == 200 and s["llm"]["api_key"].startswith("****") and "1234567890" not in json.dumps(s))
         r = c.put("/api/settings", json={"llm": {"api_key": "****7890", "model": "mock-model"}})
         check("回传掩码不会覆盖真实 Key", "sk-test-1234567890" in (soul / "config.json").read_text("utf-8"))
-        r = c.get("/v1/models")
+        check("未提供代理密钥时拒绝请求", c.get("/v1/models").status_code == 401)
+        r = proxy.get("/v1/models")
         check("/v1/models 转发", r.status_code == 200 and r.json()["data"][0]["id"] == "mock-model")
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [
             {"role": "system", "content": "你是一个助手"}, {"role": "user", "content": "我早上一般喝什么咖啡？"}]})
         if not check("代理：非流式请求成功", r.status_code == 200 and "choices" in r.text, f"{r.status_code} {r.text[:300]}"):
             raise SystemExit(1)
@@ -374,7 +382,7 @@ def main():
         check("代理：响应头带召回信息", r.headers.get("x-starwish-recalled", "") != "")
         sent = mock_app.state.last
         check("代理：注入后仍只有一条 system", sum(1 for m in sent["messages"] if m["role"] == "system") == 1)
-        with c.stream("POST", "/v1/chat/completions", json={"model": "x", "stream": True, "messages": [
+        with proxy.stream("POST", "/v1/chat/completions", json={"model": "x", "stream": True, "messages": [
                 {"role": "user", "content": "Atlas 什么时候上线？"}]}) as resp:
             body = b"".join(resp.iter_raw()).decode()
         parts = []
@@ -451,33 +459,38 @@ def main():
         check("无令牌不能撤销 (403)", r.status_code == 403)
         check("主人可使用现有令牌清除令牌", c.put("/api/settings", json={"core": {"owner_token": ""}},
                                              headers={"Authorization": "Bearer owner-secret-token-1"}).status_code == 200)
+        check("显式启用带令牌的 MCP 主人编辑", c.put("/api/settings", json={
+            "core": {"owner_token": OWNER_TOKEN, "mcp_owner_edit": True},
+        }).status_code == 200)
+        c.headers["X-StarWish-Owner"] = OWNER_TOKEN
+        proxy.headers["X-StarWish-Owner"] = OWNER_TOKEN
         # 代理里的主人指令
         n_up = mock_app.state.last
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "/核心"}]})
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "/核心"}]})
         txt = r.json()["choices"][0]["message"]["content"]
         check("代理：/核心 本地回复、不发上游", "核心记忆" in txt and r.headers.get("x-starwish-core-command") == "1" and mock_app.state.last is n_up, txt[:200])
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "/核心 喜好 + 喜欢看星星"}]})
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "/核心 喜好 + 喜欢看星星"}]})
         check("代理：/核心 修改直接生效", "已更新" in r.json()["choices"][0]["message"]["content"] and "喜欢看星星" in c.get("/api/core").json()["text"])
-        with c.stream("POST", "/v1/chat/completions", json={"model": "x", "stream": True, "messages": [{"role": "user", "content": "/核心 历史"}]}) as resp:
+        with proxy.stream("POST", "/v1/chat/completions", json={"model": "x", "stream": True, "messages": [{"role": "user", "content": "/核心 历史"}]}) as resp:
             sb = b"".join(resp.iter_raw()).decode()
         check("代理：/核心 支持流式", "核心记忆修改" in sb and "[DONE]" in sb, sb[:200])
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "记住，以后叫我阿九"}]})
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "记住，以后叫我阿九"}]})
         rep = r.json()["choices"][0]["message"]["content"]
         cc = c.get("/api/core").json()
         check("代理：主人原话「以后叫我X」直接生效且仍转发模型", "阿九" in cc["sections"]["owner"]["content"] and "ECHO-SYSTEM" in rep and "阿九" in rep, rep[:300])
         h = c.get("/api/core/history?limit=1").json()[0]
         check("代理指令记入日志（来源 + 主人原话 + 前后）", h["source"] == "proxy-natural" and "阿九" in h["instruction"] and "阿九" not in h["before"]["owner"], str(h)[:300])
         c.post("/api/core/lock", json={"locked": True, "confirm": True})
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "记住，以后叫我锁定测试"}]})
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "记住，以后叫我锁定测试"}]})
         check("代理：上锁时主人原话转为提案", "锁定测试" not in c.get("/api/core").json()["text"]
               and any("锁定测试" in p["content"] for p in c.get("/api/proposals").json()))
         c.post("/api/core/lock", json={"locked": False, "confirm": True})
         c.put("/api/settings", json={"core": {"chat_commands": False, "natural_commands": False}})
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "/核心"}]})
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "/核心"}]})
         check("可在设置里关闭对话指令", r.headers.get("x-starwish-core-command") is None and "ECHO-SYSTEM" in r.json()["choices"][0]["message"]["content"])
         c.put("/api/settings", json={"core": {"chat_commands": True, "natural_commands": True}})
         # 注入里也包含最新核心
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "你好"}]})
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "你好"}]})
         check("代理注入的是最新核心记忆", "阿九" in r.json()["choices"][0]["message"]["content"])
         check("core.md 带版本号", f"r{c.get('/api/core').json()['rev']}" in (soul / "core.md").read_text("utf-8"))
 
@@ -534,22 +547,22 @@ def main():
         r = c.post("/api/skills/weekly-report/rollback", json={"rev": prev["rev"], "mode": "undo", "confirm": True})
         check("技能回滚（撤销某次补丁）", r.json().get("success") and "标出风险" not in c.get("/api/skills/weekly-report").json()["content"], r.text[:200])
         # 注入
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "帮我写这周的周报"}]})
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "帮我写这周的周报"}]})
         rep = r.json()["choices"][0]["message"]["content"]
         check("代理注入相关技能（渐进式披露）", "【星愿·相关技能】" in rep and "weekly-report" in rep and "weekly-report" in r.headers.get("x-starwish-skills", ""), rep[-300:])
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "今天天气怎么样"}]})
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "今天天气怎么样"}]})
         check("无关问题不注入技能", "相关技能" not in r.json()["choices"][0]["message"]["content"])
         # 后台巡检：计数器跨轮累积
         c.put("/api/settings", json={"evolve": {"nudge_interval": 1000}})
-        c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "你好"}]})
+        proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "你好"}]})
         k0 = c.get("/api/evolve/status").json()["iters_since_skill"]
         c.put("/api/settings", json={"evolve": {"nudge_interval": k0 + 3}})
         mock_app.state.reviews = 0
         for q in ["博客部署老失败", "试了 hexo d 报错，改成先 git pull 再 deploy 就好了"]:
-            c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": q}]})
+            proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": q}]})
         st1 = c.get("/api/evolve/status").json()
         check("巡检计数器按轮累积（跨会话不重置）", st1["iters_since_skill"] == k0 + 2 and getattr(mock_app.state, "reviews", 0) == 0, str(st1)[:200])
-        c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "好的谢谢"}]})
+        proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "好的谢谢"}]})
         for _ in range(100):
             if c.get("/api/evolve/status").json()["running"] is False and getattr(mock_app.state, "reviews", 0) >= 1:
                 break
@@ -573,7 +586,7 @@ def main():
         h = c.get("/api/skills/deploy-blog/history").json()[0]
         check("修补记录来源=后台巡检、策略=模糊匹配", h["source"] == "review" and h.get("strategy") == "whitespace", str(h)[:200])
         # 巡检写出危险技能 → 转批准
-        c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "危险测试：磁盘满了"}]})
+        proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "危险测试：磁盘满了"}]})
         r = c.post("/api/evolve/review", json={"background": False}).json()
         check("巡检产出的危险技能不会生效（转批准）", r.get("staged") == 1 and not (soul / "skills" / "evil-cleanup").exists(), json.dumps(r, ensure_ascii=False)[:300])
         for p in c.get("/api/skills/pending").json():
@@ -587,12 +600,12 @@ def main():
         check("批准后才创建", c.get("/api/skills/need-approve").status_code == 200)
         c.put("/api/settings", json={"evolve": {"approval": "auto", "nudge_interval": 10}})
         # 对话指令
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "/技能"}]})
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "/技能"}]})
         check("代理 /技能 列表（本地回复）", "deploy-blog" in r.json()["choices"][0]["message"]["content"] and r.headers.get("x-starwish-core-command") == "1")
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "/技能 差评 weekly-report 太啰嗦"}]})
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "/技能 差评 weekly-report 太啰嗦"}]})
         check("代理 /技能 差评", "差评" in r.json()["choices"][0]["message"]["content"] and "weekly-report" in c.get("/api/evolve/status").json()["needs_fix"])
         mock_app.state.reviews = 0
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "把刚才的做法存成技能"}]})
+        r = proxy.post("/v1/chat/completions", json={"model": "x", "messages": [{"role": "user", "content": "把刚才的做法存成技能"}]})
         for _ in range(100):
             if getattr(mock_app.state, "reviews", 0) >= 1 and not c.get("/api/evolve/status").json()["running"]:
                 break
@@ -622,7 +635,8 @@ def main():
             label = "极简 JSON-RPC 后备" if fb else "官方 mcp SDK"
             init, tl, call, prop, upd, upd2, und, sks = mcp_session(env, fb)
             names = sorted(t["name"] for t in (tl or {}).get("result", {}).get("tools", []))
-            check(f"MCP[{label}] 初始化", init and "result" in init, str(init)[:200])
+            check(f"MCP[{label}] 初始化，服务名为 starwish",
+                  (init or {}).get("result", {}).get("serverInfo", {}).get("name") == "starwish", str(init)[:200])
             check(f"MCP[{label}] 核心记忆工具齐全、无重复且两种传输一致",
                   memory_tools <= set(names) and len(names) == len(set(names)) and (not fb or names == sdk_tools), str(names))
             if not fb:
@@ -634,7 +648,7 @@ def main():
             t = lambda m: ((m or {}).get("result", {}).get("content") or [{}])[0].get("text", "")
             tag = "MCP主人指令测试" + ("B" if fb else "A")
             hh = c.get("/api/core/history?limit=10").json()
-            check(f"MCP[{label}] update_core 带主人原话直接生效", "已更新" in t(upd) and any(tag in (x.get("after") or {}).get("preferences", "") for x in hh), t(upd))
+            check(f"MCP[{label}] update_core 带主人令牌和原话直接生效", "已更新" in t(upd) and any(tag in (x.get("after") or {}).get("preferences", "") for x in hh), t(upd))
             check(f"MCP[{label}] update_core 无主人原话转为提案", "提案" in t(upd2) and "没有主人原话" not in c.get("/api/core").json()["text"], t(upd2))
             check(f"MCP[{label}] undo_core 撤销", "已更新" in t(und) and tag not in c.get("/api/core").json()["text"], t(und))
             check(f"MCP[{label}] skill_manage 创建技能（前台自觉）", "已创建" in t(sks[0]), t(sks[0]))
@@ -682,7 +696,7 @@ def main():
         r = c.post("/api/secrets/encrypt", json={"passphrase": "master-pw"})
         raw = (soul / "config.json").read_text("utf-8")
         check("开启后 config.json 不含明文 Key", r.status_code == 200 and "sk-test-1234567890" not in raw and "enc:" in raw)
-        r = c.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+        r = proxy.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
         check("解锁状态下代理仍可用", r.status_code == 200)
 
         print("== 事件日志")
@@ -690,6 +704,8 @@ def main():
         types = {e["type"] for e in ev}
         check("事件日志记录各类操作", {"star_add", "star_edit", "star_soft_delete", "core_change", "core_lock", "skill_change", "skill_staged", "evolve_review", "proposal_approve", "recall", "restore"} <= types, str(types))
     finally:
+        proxy.close()
+        c.close()
         srv.terminate()
         try:
             srv.wait(timeout=10)

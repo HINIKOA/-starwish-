@@ -1,6 +1,7 @@
 import hashlib
 import io
 import os
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from argparse import ArgumentParser, Namespace
 from pathlib import Path
 from unittest.mock import patch
 
+from tests.windows_pe_fixture import pe_header_fixture
 from tools import build_windows as build, windows_artifact, windows_build_output, windows_runtime_build, windows_source
 
 
@@ -209,7 +211,7 @@ class WindowsBuildLockTest(unittest.TestCase):
             root = Path(directory)
             stage = root / "stage"
             stage.mkdir()
-            exe = build.pack_onefile(stage, root / "package.exe", "1.2.3", b"MZ")
+            exe = build.pack_onefile(stage, root / "package.exe", "1.2.3", pe_header_fixture())
             manifest = build.write_release_manifest(exe, "1.2.3")
             previous = manifest.read_bytes()
             with patch.object(Path, "replace", side_effect=PermissionError("destination busy")):
@@ -217,6 +219,50 @@ class WindowsBuildLockTest(unittest.TestCase):
                     build.write_release_manifest(exe, "1.2.3")
             self.assertEqual(manifest.read_bytes(), previous)
             self.assertCountEqual(root.iterdir(), [stage, exe, manifest])
+
+    def test_reads_footer_before_terminal_certificate_and_alignment(self):
+        artifact = windows_artifact
+        tag = "1.2.3-abcdef1234"
+        certificate_entry = struct.pack("<IHH", 16, 0x200, 2) + b"layout!!"
+        for length in range(8, 16):
+            stub, payload = pe_header_fixture(), b"x" * length
+            footer = artifact.make_trailer(len(stub), len(payload), tag)
+            end = len(stub) + len(payload) + len(footer)
+            pad = b"\0" * (-end % 8)
+            with self.subTest(padding=len(pad)):
+                struct.pack_into("<II", stub, 88 + 112 + 4 * 8, end + len(pad), len(certificate_entry))
+                result = artifact._trailer(io.BytesIO(stub + payload + footer + pad + certificate_entry))
+                self.assertEqual((result["offset"], result["size"], result["footer_end"], result["tag"]),
+                                 (len(stub), len(payload), end, tag))
+
+    def test_rejects_damaged_certificate_or_nonadjacent_footer(self):
+        artifact = windows_artifact
+        stub = pe_header_fixture()
+        payload = b"non-executable test payload"
+        footer = artifact.make_trailer(len(stub), len(payload), "1.2.3-abcdef1234")
+        end = len(stub) + len(payload) + len(footer)
+        pad = b"\0" * (-end % 8)
+        certificate = struct.pack("<IHH", 16, 0x200, 2) + b"layout!!"
+        directory = 88 + 112 + 4 * 8
+        struct.pack_into("<II", stub, directory, end + len(pad), len(certificate))
+        body = stub + payload + footer
+        cases = (body + pad + certificate[:-1],
+                 body + b"x" + pad[1:] + certificate,
+                 body + pad + struct.pack("<IHH", 24, 0x200, 2) + b"layout!!",
+                 body + pad + certificate + b"extra bytes")
+        for raw in cases:
+            with self.subTest(length=len(raw)), self.assertRaises(ValueError):
+                artifact._trailer(io.BytesIO(raw))
+
+    def test_unsigned_footer_cannot_have_padding_or_overlap_a_pe_section(self):
+        artifact = windows_artifact
+        stub, payload = pe_header_fixture(), b"payload"
+        footer = artifact.make_trailer(len(stub), len(payload), "1.2.3-abcdef1234")
+        with self.assertRaises(ValueError):
+            artifact._trailer(io.BytesIO(stub + payload + footer + b"\0"))
+        struct.pack_into("<II", stub, 88 + 240 + 16, 1, len(stub))
+        with self.assertRaises(ValueError):
+            artifact._trailer(io.BytesIO(stub + payload + footer))
 
     def test_fetch_replaces_bad_cache_only_after_verifying_download(self):
         with tempfile.TemporaryDirectory() as directory:

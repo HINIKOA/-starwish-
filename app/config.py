@@ -116,7 +116,7 @@ DEFAULT_CONFIG = {
         "owner_token": "",          # 主人令牌：远程 API 带上它才能直接改核心记忆（为空时只信任本机 127.0.0.1）
         "chat_commands": True,      # 代理里识别 /核心 指令
         "natural_commands": True,   # 代理里识别「记住，以后叫我X」等主人原话
-        "mcp_owner_edit": True,     # MCP 的 update_core 带主人原话时直接生效（否则转提案）
+        "mcp_owner_edit": False,    # Opt-in; the same owner token as REST is also required.
     },
     "evolve": {
         "enabled": True,            # 自进化总开关
@@ -237,6 +237,7 @@ DEFAULT_CONFIG = {
     "model_efforts": {"chat": {}, "maintain": {}, "vision": {}},
     "model_choices": {"chat": [], "vision": []},
     "server": {"host": "127.0.0.1", "port": 7860, "open_browser": True},
+    "imports": {"allowed_roots": []},
     "secrets_encrypted": False,
     "secrets_salt": "",
 }

@@ -1,5 +1,5 @@
 // 星愿 StarWish —— 核心记忆模块页面（查看 / 编辑三段 / 锁定 / 提案 / 版本历史与回滚 / 主人指令）
-import { saveProtectedSettings } from "./owner-settings.js";
+import { fetchOwnerAware, saveProtectedSettings } from "./owner-settings.js";
 
 // 事件时间：优先用 Unix 时间戳按本机时区显示，避免显示成 UTC
 const evTime = (x) => (x && x.t ? new Date(x.t * 1000).toLocaleString("zh-CN", { hour12: false }) : String((x && x.ts) || "").replace("T", " ").slice(0, 19));
@@ -11,7 +11,7 @@ const fmtDate = (t) => (t ? new Date(t * 1000).toLocaleString("zh-CN", { hour12:
 async function api(path, opts = {}) {
   const o = { ...opts, headers: { ...(opts.headers || {}) } };
   if (o.body && typeof o.body !== "string") { o.body = JSON.stringify(o.body); o.headers["Content-Type"] = "application/json"; }
-  const r = await fetch(path, o);
+  const r = await fetchOwnerAware(path, o);
   let data = null;
   try { data = await r.json(); } catch { data = null; }
   if (!r.ok) {
@@ -80,7 +80,8 @@ function renderEdit() {
     const k = b.dataset.save;
     if (!confirm(`确认修改「${C.sections[k].title}」？改动会记入永久日志，可随时撤销。`)) return;
     safe(async () => {
-      await api("/api/core", { method: "PUT", body: { section: k, content: $("#t_" + k).value, note: $("#n_" + k).value, confirm: true } });
+      const r = await api("/api/core", { method: "PUT", body: { section: k, content: $("#t_" + k).value, note: $("#n_" + k).value, confirm: true } });
+      if (r.audit_pending) { toast(r.detail); return; }
       toast("已保存，版本 +1"); await load();
     });
   }));
@@ -88,7 +89,11 @@ function renderEdit() {
 
 $("#lockBtn").onclick = () => {
   if (!confirm(C.locked ? "解锁后，主人可以编辑，主人指令也会直接生效。确认解锁？" : "上锁后所有直接修改都会被拒绝（远程指令转为提案）。确认上锁？")) return;
-  safe(async () => { await api("/api/core/lock", { method: "POST", body: { locked: !C.locked, confirm: true } }); toast(C.locked ? "已解锁" : "已上锁"); await load(); refreshTab(); });
+  safe(async () => {
+    const r = await api("/api/core/lock", { method: "POST", body: { locked: !C.locked, confirm: true } });
+    if (r.audit_pending) { toast(r.detail); return; }
+    toast(C.locked ? "已解锁" : "已上锁"); await load(); refreshTab();
+  });
 };
 
 // ---------------- 提案 ----------------
@@ -109,7 +114,8 @@ async function renderProposals() {
     toast("已批准"); await load(); renderProposals();
   })));
   $$("[data-no]").forEach((b) => (b.onclick = () => safe(async () => {
-    await api(`/api/proposals/${b.dataset.no}/reject`, { method: "POST" }); toast("已拒绝"); await load(); renderProposals();
+    const r = await api(`/api/proposals/${b.dataset.no}/reject`, { method: "POST" });
+    toast(r.audit_pending ? "已拒绝，审计待补记" : "已拒绝"); await load(); renderProposals();
   })));
 }
 
@@ -140,6 +146,7 @@ async function renderHistory() {
       </div>`).join("")}`;
   const go = (body, msg) => confirm(msg) && safe(async () => {
     const r = await api("/api/core/rollback", { method: "POST", body: { ...body, confirm: true } });
+    if (r.audit_pending) { toast(r.detail); return; }
     toast(r.applied ? `已生成新版本 r${r.rev}` : "内容没有变化"); await load(); renderHistory();
   });
   $$("[data-to]").forEach((b) => (b.onclick = () => go({ rev: +b.dataset.to, mode: "to" }, `回到 r${b.dataset.to}？（会生成一个新版本，可再撤销）`)));
@@ -168,7 +175,7 @@ function renderCommand() {
     <div class="opts">
       <label><input type="checkbox" id="o_chat" ${s.chat_commands !== false ? "checked" : ""}> 代理识别 /核心 指令</label>
       <label><input type="checkbox" id="o_nat" ${s.natural_commands !== false ? "checked" : ""}> 代理识别「记住，以后叫我X」</label>
-      <label><input type="checkbox" id="o_mcp" ${s.mcp_owner_edit !== false ? "checked" : ""}> MCP update_core 带主人原话时直接生效</label>
+      <label><input type="checkbox" id="o_mcp" ${s.mcp_owner_edit === true ? "checked" : ""}> 允许 MCP 在验证主人令牌后直接修改核心</label>
       <div></div>
     </div>
     <label>主人令牌（远程 API 用 <code>Authorization: Bearer 令牌</code> 调 /api/core/update；留空 = 只信任本机）</label>

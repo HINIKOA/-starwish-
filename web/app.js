@@ -3,6 +3,7 @@
 
 import { initSettings, toggleSettings } from "./settings.js?v=eye-shared-vision-1";
 import { initDrawers } from "./drawers.js?v=chat-dock-1";
+import { fetchOwnerAware } from "./owner-settings.js";
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -15,7 +16,7 @@ async function api(path, opts = {}) {
     o.body = JSON.stringify(o.body);
     o.headers["Content-Type"] = "application/json";
   }
-  const r = await fetch(path, o);
+  const r = await fetchOwnerAware(path, o);
   let data = null;
   try { data = await r.json(); } catch { data = null; }
   if (!r.ok) {
@@ -27,6 +28,7 @@ async function api(path, opts = {}) {
   return data;
 }
 let toastTimer;
+const auditMessage = (result, message) => result?.audit_pending ? `${message}，审计待补记` : message;
 function toast(msg, err = false) {
   const t = $("#toast");
   t.textContent = msg;
@@ -794,16 +796,16 @@ async function openStar(id, ownerToken = "") {
       toast(e.message, true);
     } finally { button.disabled = false; }
   };
-  const act = (p, msg) => safe(async () => { await api(`/api/stars/${id}/${p}`, { method: "POST", headers: ownerHeaders() }); toast(msg); await refresh(); openStar(id, ownerToken); });
+  const act = (p, msg) => safe(async () => { const r = await api(`/api/stars/${id}/${p}`, { method: "POST", headers: ownerHeaders() }); toast(auditMessage(r, msg)); await refresh(); openStar(id, ownerToken); });
   $("#sSave").onclick = () => safe(async () => {
-    await api("/api/stars/" + id, { method: "PATCH", headers: ownerHeaders(), body: { summary: $("#sSummary").value, content: $("#sContent").value, tags: $("#sTags").value, importance: +$("#sImp").value } });
-    toast("已保存"); await refresh(); openStar(id, ownerToken);
+    const r = await api("/api/stars/" + id, { method: "PATCH", headers: ownerHeaders(), body: { summary: $("#sSummary").value, content: $("#sContent").value, tags: $("#sTags").value, importance: +$("#sImp").value } });
+    toast(auditMessage(r, "已保存")); await refresh(); openStar(id, ownerToken);
   });
   $("#sBright").onclick = () => act("brighten", "变亮了");
   $("#sDim").onclick = () => act("dim", "变暗了");
   if ($("#sDel")) $("#sDel").onclick = () => confirm("隐藏这颗星？（可随时恢复）") && act("delete", "已隐藏");
   if ($("#sRestore")) $("#sRestore").onclick = () => act("restore", "已恢复");
-  if ($("#sUnfuse")) $("#sUnfuse").onclick = () => confirm("把这颗融合星拆开，还原成原来的几颗？") && safe(async () => { await api(`/api/stars/${id}/unfuse`, { method: "POST" }); toast("已拆开还原"); closeDrawer(); await refresh(); });
+  if ($("#sUnfuse")) $("#sUnfuse").onclick = () => confirm("把这颗融合星拆开，还原成原来的几颗？") && safe(async () => { const r = await api(`/api/stars/${id}/unfuse`, { method: "POST", headers: ownerHeaders() }); toast(auditMessage(r, "已拆开还原")); closeDrawer(); await refresh(); });
 }
 
 function sourceControl(sid) {
@@ -836,7 +838,7 @@ async function panelProposals(showAll = false) {
     if (!confirm("批准后会修改核心记忆，确认？")) return;
     safe(async () => { await api(`/api/proposals/${id}/approve`, { method: "POST", body: { confirm: true, content: $("#pc_" + id).value } }); toast("已批准并写入核心记忆"); await refresh(); panelProposals(showAll); });
   }));
-  document.querySelectorAll("[data-no]").forEach((b) => (b.onclick = () => safe(async () => { await api(`/api/proposals/${b.dataset.no}/reject`, { method: "POST" }); await refresh(); panelProposals(showAll); })));
+  document.querySelectorAll("[data-no]").forEach((b) => (b.onclick = () => safe(async () => { const r = await api(`/api/proposals/${b.dataset.no}/reject`, { method: "POST" }); toast(auditMessage(r, "已拒绝")); await refresh(); panelProposals(showAll); })));
 }
 
 // —— 新增星 ——
@@ -854,7 +856,7 @@ function panelAdd() {
   `);
   $("#aGo").onclick = () => safe(async () => {
     const r = await api("/api/stars", { method: "POST", body: { content: $("#aContent").value, summary: $("#aSummary").value, tags: $("#aTags").value, importance: +$("#aImp").value, source: "panel", merge_near: $("#aMerge").checked } });
-    toast(r.merged ? `已合并到 #${r.id}` : r.duplicate ? `已存在 #${r.id}` : `新星 #${r.id} 已点亮`);
+    toast(r.audit_pending ? `记录 #${r.id} 已保存，审计待补记` : r.merged ? `已合并到 #${r.id}` : r.duplicate ? `已存在 #${r.id}` : `新星 #${r.id} 已点亮`);
     await refresh(); flyTo(r.id); openStar(r.id);
   });
 }
@@ -915,7 +917,7 @@ async function panelSync() {
     organizeNow.textContent = "整理中…";
     try {
       const r = await api("/api/maintenance/consolidate?background=false", { method: "POST" });
-      toast(`${r.ok ? "整理完成" : "整理部分失败"}：补分类 ${r.assigned} 颗，补标签 ${r.tagged} 颗`, !r.ok);
+      toast(auditMessage(r, `${r.ok ? "整理完成" : "整理部分失败"}：补分类 ${r.assigned} 颗，补标签 ${r.tagged} 颗`), !r.ok);
       await refresh();
       if (organizeNow.isConnected && !$("#drawer").classList.contains("hidden")) await panelSync();
     } finally { organizeNow.disabled = false; organizeNow.textContent = "立即整理"; }
@@ -923,7 +925,9 @@ async function panelSync() {
   $("#fusePrev").onclick = () => safe(async () => { const r = await api("/api/stars/fuse/preview");
     $("#fuseBox").innerHTML = r.groups.map((g) => `<div class="card"><div class="meta">${g.ids.length} 颗 · 相似度 ${g.score}</div>${g.summaries.map(esc).join("<br>")}</div>`).join("") || '<div class="sub">现在没有足够相似的星。</div>'; });
   $("#fuseGo").onclick = () => safe(async () => { $("#fuseGo").disabled = true; $("#fuseGo").textContent = "融合中…";
-    const r = await api("/api/stars/fuse", { method: "POST", body: {} }); toast(r.fused.length ? `融合了 ${r.fused.length} 组` : "现在没有足够相似的星"); closeDrawer(); await refresh(); });
+    const r = await api("/api/stars/fuse", { method: "POST", body: {} });
+    const pending = r.fused.find((item) => item.star.audit_pending)?.star;
+    toast(auditMessage(pending, r.fused.length ? `融合了 ${r.fused.length} 组` : "现在没有足够相似的星")); closeDrawer(); await refresh(); });
   $("#snapGo").onclick = () => safe(async () => { const r = await api("/api/sync/snapshot", { method: "POST" }); toast("快照：" + r.name); panelSync(); });
   document.querySelectorAll("[data-rl]").forEach((b) => (b.onclick = () => {
     if (!confirm("用这个快照覆盖当前灵魂包？（会先自动备份当前状态）")) return;

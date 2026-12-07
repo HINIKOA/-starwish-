@@ -219,18 +219,15 @@ def preview(workspace: Path, soul: Path, *, disable_server: str = "", include_ho
                                      or not launcher_exe.is_file()):
         raise ValueError("Use the absolute path to an existing StarWish Windows launcher supporting --mcp.")
     portable = None if launcher_exe is not None else _portable_python()
-    uv = None if portable or launcher_exe is not None else shutil.which("uv")
     cwd = ROOT
     if launcher_exe is not None:
         launcher_exe = launcher_exe.resolve(strict=True)
         command, args, cwd = str(launcher_exe), ["--mcp"], launcher_exe.parent
     elif portable:
         command, args = str(portable), [str(ROOT / "mcp_server.py")]
-    elif uv:
-        command = uv
-        args = ["run", "--no-project", "--with-requirements", str(ROOT / "requirements.txt"),
-                "--python", sys._base_executable, "python", str(ROOT / "mcp_server.py")]
     else:
+        if sys.version_info < (3, 11):
+            raise ValueError("Use a Python 3.11+ environment installed from requirements.lock, or a portable launcher.")
         command, args = sys.executable, [str(ROOT / "mcp_server.py")]
     config = ["# StarWish project profile. Preview only; merge intentionally.",
               "[mcp_servers.starwish]", f"command = {_toml(command)}",

@@ -8,8 +8,10 @@
 """
 from __future__ import annotations
 
+import copy
 import difflib
 import json
+import os
 
 from .. import config
 from .store import SECTIONS, write_lock
@@ -30,20 +32,76 @@ def diff_lines(a: str, b: str) -> list[list[str]]:
     return out
 
 
+def _parse_core_event(line: bytes) -> dict | None:
+    if b'"core_' not in line:
+        return None
+    try:
+        event = json.loads(line)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    return event if isinstance(event, dict) and event.get("type") in CHANGE_TYPES else None
+
+
+class _HistoryIndex:
+    """An in-process index; the JSONL remains the only source of truth."""
+
+    def __init__(self):
+        self.key = None
+        self.fingerprint = None
+        self.offset = 0
+        self.anchor = b""
+        self.events = []
+        self.tail = None
+
+    @staticmethod
+    def _anchor(stream, offset):
+        start = max(0, offset - 128)
+        stream.seek(start)
+        return stream.read(offset - start)
+
+    def refresh(self, path):
+        try:
+            stream = path.open("rb")
+        except FileNotFoundError:
+            self.__init__()
+            return
+        with stream:
+            st = os.fstat(stream.fileno())
+            key = (path.resolve(), st.st_dev, st.st_ino)
+            fingerprint = (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if key == self.key and fingerprint == self.fingerprint:
+                return
+            if (key != self.key or self.fingerprint is None or st.st_size <= self.fingerprint[0]
+                    or self._anchor(stream, self.offset) != self.anchor):
+                self.__init__()
+            stream.seek(self.offset)
+            self.tail = None
+            remaining = st.st_size - self.offset
+            while remaining > 0:
+                line = stream.readline(remaining)
+                if not line:
+                    break
+                event = _parse_core_event(line)
+                if not line.endswith(b"\n"):
+                    # Replay the unfinished tail on append instead of caching it twice.
+                    self.tail = event
+                    break
+                remaining -= len(line)
+                self.offset += len(line)
+                if event is not None:
+                    self.events.append(event)
+            self.anchor = self._anchor(stream, self.offset)
+            self.key, self.fingerprint = key, fingerprint
+
+
+_index = _HistoryIndex()
+
+
 def _iter_raw():
-    p = config.EVENTS_PATH
-    if not p.exists():
-        return
-    with open(p, "rb") as f:
-        for ln in f:
-            if b'"core_' not in ln:
-                continue
-            try:
-                e = json.loads(ln)
-            except Exception:
-                continue
-            if isinstance(e, dict) and e.get("type") in CHANGE_TYPES:
-                yield e
+    _index.refresh(config.EVENTS_PATH)
+    yield from _index.events
+    if _index.tail is not None:
+        yield _index.tail
 
 
 def _normalize(e: dict, legacy_no: list[int]) -> dict:
@@ -62,7 +120,8 @@ def _normalize(e: dict, legacy_no: list[int]) -> dict:
             "source": e.get("source", ""), "actor": e.get("actor", ""), "note": e.get("note", ""),
             "instruction": e.get("instruction", ""), "changed": e.get("changed", []),
             "before": e.get("before", {}), "after": e.get("after", {}), "snapshot": e.get("snapshot"),
-            "rollbackable": True}
+            "rollbackable": True,
+            **{k: e[k] for k in ("target_rev", "target_legacy") if k in e}}
 
 
 @write_lock()
@@ -72,7 +131,7 @@ def all_entries() -> list[dict]:
 
     recover_pending_decisions()
     n = [0]
-    return [_normalize(e, n) for e in _iter_raw()]
+    return [_normalize(copy.deepcopy(e), n) for e in _iter_raw()]
 
 
 def list_history(limit: int = 100, with_diff: bool = True, include_lock: bool = True) -> list[dict]:
@@ -92,12 +151,5 @@ def find_entry(rev: int | None = None, legacy_no: int | None = None) -> dict | N
         if rev is not None and x.get("rev") == rev and x["kind"] != "lock":
             return x
         if legacy_no is not None and x.get("legacy_no") == legacy_no:
-            return x
-    return None
-
-
-def last_change(exclude_undo_chain: bool = False) -> dict | None:
-    for x in reversed(all_entries()):
-        if x["kind"] != "lock" and x.get("changed"):
             return x
     return None

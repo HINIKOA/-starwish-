@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 
 from . import edit, history
-from .store import SECTIONS, load_core, norm_section
+from .store import SECTIONS, CoreEditPendingError, load_core, norm_section
 
 SLASH = re.compile(r"^\s*[/／](核心|core)(?:\s+|$)(.*)$", re.S | re.I)
 _Q = "「」“”\"'‘’《》"
@@ -176,13 +176,18 @@ def execute(cmd: dict, source: str, authorized: bool) -> dict:
             return {"reply": "核心记忆已上锁，请先在面板解锁再回滚。", "result": None}
         try:
             res = edit.undo_last(source=source) if op == "undo" else edit.rollback(rev=cmd["rev"], confirm=True, source=source)
+        except CoreEditPendingError as exc:
+            return {"reply": str(exc), "result": exc.result()}
         except KeyError as e:
             return {"reply": str(e).strip("'"), "result": None}
         res["proposed"] = False
         return {"reply": _describe(res) + ("\n" + _fmt_core() if res.get("applied") else ""), "result": res}
     if op == "edit":
-        res = edit.owner_update(cmd["changes"], source=source, authorized=authorized,
-                                instruction=cmd.get("instruction", ""))
+        try:
+            res = edit.owner_update(cmd["changes"], source=source, authorized=authorized,
+                                    instruction=cmd.get("instruction", ""))
+        except CoreEditPendingError as exc:
+            return {"reply": str(exc), "result": exc.result()}
         return {"reply": _describe(res), "result": res}
     return {"reply": HELP, "result": None}
 

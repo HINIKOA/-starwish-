@@ -5,6 +5,7 @@
 接口部分启动真实服务器（假声纹后端：纯音频率即身份）+ 模拟上游（转写 / 视觉模型 / LLM / 模型下载）。
 如果本机已装 sherpa-onnx 且有真实模型（环境变量 STARWISH_REAL_VOICE_DIR 指向的目录，含 campplus.onnx / model.int8.onnx / four.wav），再用真实四人对话录音跑一遍分人。
 """
+import hashlib
 import io
 import json
 import math
@@ -34,6 +35,8 @@ from smoke_test import check, free_port, wait_up, RESULTS  # noqa: E402
 
 SR = 16000
 JPG = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ=="
+EMBED_FIXTURE = b"ONNX" + b"\0" * 5000
+SEG_FIXTURE = b"SEG" + b"\0" * 3000
 
 
 def tone(freq, sec, amp=0.3):
@@ -178,13 +181,12 @@ def start_mock(port):
     app = FastAPI()
     st = app.state
     st.bodies, st.stt_calls, st.identify = [], 0, 0
-    emb = b"ONNX" + b"\0" * 5000
+    st.corrupt_embedding = False
     tbuf = io.BytesIO()
     with tarfile.open(fileobj=tbuf, mode="w:bz2") as tf:
-        data = b"SEG" + b"\0" * 3000
         info = tarfile.TarInfo("sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx")
-        info.size = len(data)
-        tf.addfile(info, io.BytesIO(data))
+        info.size = len(SEG_FIXTURE)
+        tf.addfile(info, io.BytesIO(SEG_FIXTURE))
     seg = tbuf.getvalue()
 
     @app.get("/v1/models")
@@ -193,7 +195,8 @@ def start_mock(port):
 
     @app.get("/rel/speaker-recongition-models/{name}")
     def m1(name: str):
-        return Response(emb, media_type="application/octet-stream")
+        data = b"X" + EMBED_FIXTURE[1:] if st.corrupt_embedding else EMBED_FIXTURE
+        return Response(data, media_type="application/octet-stream")
 
     @app.get("/rel/speaker-segmentation-models/{name}")
     def m2(name: str):
@@ -262,9 +265,25 @@ def api_tests():
     mock = start_mock(up)
     U, B = f"http://127.0.0.1:{up}", f"http://127.0.0.1:{port}"
     env = {**os.environ, "STARWISH_SOUL_DIR": str(soul), "STARWISH_MODELS_DIR": str(mdir), "STARWISH_VOICE_BACKEND": "fake",
-           "STARWISH_VOICE_MODEL_BASE": U + "/rel", "PYTHONIOENCODING": "utf-8"}
+           "STARWISH_VOICE_MODEL_BASE": U + "/rel", "PYTHONIOENCODING": "utf-8",
+           "STARWISH_NO_WATCH": "1", "STARWISH_NO_DAILY": "1", "STARWISH_NO_SCHEDULER": "1",
+           "STARWISH_NO_EMBED_BOOT": "1"}
+    hashes = {key: hashlib.sha256(data).hexdigest()
+              for key, data in (("embedding", EMBED_FIXTURE), ("segmentation", SEG_FIXTURE))}
+    launcher = """
+import json, sys
+root, encoded_hashes, *args = sys.argv[1:]
+sys.path.insert(0, root)
+from app.voice.models import MODELS
+for kind, digest in json.loads(encoded_hashes).items():
+    MODELS[kind] = {**MODELS[kind], "sha256": digest, "compatible_sha256": ()}
+sys.argv = ["run.py", *args]
+from run import main
+main()
+"""
     with (TMP / "server.log").open("wb") as log:
-        srv = subprocess.Popen([sys.executable, str(ROOT / "run.py"), "--no-browser", "--port", str(port)],
+        srv = subprocess.Popen([sys.executable, "-B", "-c", launcher, str(ROOT), json.dumps(hashes),
+                                "--no-browser", "--port", str(port)],
                                env=env, cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT)
     c = httpx.Client(base_url=B, timeout=60)
     try:
@@ -285,6 +304,18 @@ def api_tests():
         check("状态里列出依赖与模型", "sherpa_onnx" in s0["deps"] and set(s0["models"]) == {"embedding", "segmentation"})
 
         print("== 一键下载插件（模拟发布页）")
+        mock.state.corrupt_embedding = True
+        c.post("/api/voice/install", json={"deps": False, "models": True}).raise_for_status()
+        for _ in range(50):
+            sm = c.get("/api/voice/status").json()
+            rejected = sm["jobs"].get("model:embedding", {})
+            if rejected.get("state") == "error" and sm["models"]["segmentation"]["installed"]:
+                break
+            time.sleep(0.2)
+        check("合成模型字节被篡改时拒绝落盘",
+              rejected.get("state") == "error" and "SHA-256" in rejected.get("error", "")
+              and not (mdir / "voice" / "campplus_zh_en_advanced.onnx").exists(), str(sm["jobs"]))
+        mock.state.corrupt_embedding = False
         c.post("/api/voice/install", json={"deps": False, "models": True})
         for _ in range(50):
             sm = c.get("/api/voice/status").json()

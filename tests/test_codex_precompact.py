@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from app import config, db, stars
+from app import config, db, events_io, star_audit, stars
 from app.evolve import codex_review
 from app.watch import compact
 from app.watch import codex_capture
@@ -101,6 +101,22 @@ class CodexPrecompactTest(unittest.TestCase):
                              [(_SUMMARY, "watch:codex:precompact")])
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM proposals").fetchone()[0], 0)
         self.assertIn(_SUMMARY, json.dumps(stars.recall("云杉书院 双盲校对", bump=False), ensure_ascii=False))
+
+    def test_worker_recovers_audit_without_reissuing_a_completed_receipt(self):
+        cfg = self.worker()
+        self.assertTrue(self.stage())
+        with (patch("app.maintenance.chat", return_value=self.reply()) as model,
+              patch.object(events_io, "_append", side_effect=PermissionError("audit temporarily unavailable"))):
+            self.assertEqual(codex_capture.drain(cfg), 1)
+            self.assertEqual(codex_capture.drain(cfg), 0)
+            model.assert_called_once()
+        with db.get_conn() as conn:
+            self.assertEqual(conn.execute("SELECT status FROM codex_turn_receipts").fetchone()[0], "done")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM star_add_audit").fetchone()[0], 1)
+        self.assertTrue(star_audit.recover_pending())
+        self.assertTrue(star_audit.recover_pending())
+        events = [e for e in db.read_events() if e["type"] == "star_add"]
+        self.assertEqual([e["content"] for e in events], [_SUMMARY])
 
     def test_normal_capture_first_retires_compact_reference_without_model(self):
         cfg = self.worker()

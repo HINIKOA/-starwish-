@@ -91,7 +91,9 @@ class GraphFlowEngineTest(unittest.TestCase):
             prefix.mkdir(parents=True)
             (prefix / "THIRD-PARTY.json").write_bytes(b"[]")
             (app / f"{build_windows.APP_NAME}.exe").write_bytes(b"folder executable")
-            stub = b"MZ-test-stub"
+            from tests.windows_pe_fixture import pe_header_fixture
+
+            stub = pe_header_fixture()
             artifact = build_windows.pack_onefile(app, root / "test.exe", "0.1.0", stub)
             trailer = build_windows.read_trailer(artifact)
             self.assertEqual(trailer["offset"], len(stub))

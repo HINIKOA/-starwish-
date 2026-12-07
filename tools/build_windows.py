@@ -28,14 +28,16 @@ from pathlib import Path
 if __package__:
     from . import windows_runtime_build as _runtime
     from . import windows_source as _source
-    from .windows_artifact import MAGIC, assemble, file_sha256, make_trailer, read_trailer, write_release_manifest
+    from .windows_artifact import (MAGIC as MAGIC, assemble, file_sha256, make_trailer as make_trailer,
+                                   read_trailer as read_trailer, write_release_manifest)
     from .windows_build_output import BuildOutput
     from .windows_launcher import DEFAULT_CC, DEFAULT_WINDRES, compile_launcher
     from .windows_runtime_inputs import inspect_runtime, plain_path as _plain_runtime_path
 else:
     import windows_runtime_build as _runtime
     import windows_source as _source
-    from windows_artifact import MAGIC, assemble, file_sha256, make_trailer, read_trailer, write_release_manifest
+    from windows_artifact import (MAGIC as MAGIC, assemble, file_sha256, make_trailer as make_trailer,
+                                  read_trailer as read_trailer, write_release_manifest)
     from windows_build_output import BuildOutput
     from windows_launcher import DEFAULT_CC, DEFAULT_WINDRES, compile_launcher
     from windows_runtime_inputs import inspect_runtime, plain_path as _plain_runtime_path

@@ -11,8 +11,8 @@ import json
 import threading
 import time
 
-from . import config, context, fusion, jobs, maintenance, stars
-from .db import get_conn, log_event
+from . import config, context, fusion, jobs, maintenance, star_audit, stars
+from .db import get_conn, log_event, next_star_change
 from .snapshot_guard import soul_guard
 
 META_TAGS = {"未闭环", "任务", "偏好", "失败", "对话", "已闭环", "宇宙之眼", "融合"}
@@ -86,12 +86,16 @@ def categories() -> list[dict]:
     return [{"major": r["cat_major"], "minor": r["cat_minor"], "count": r["n"]} for r in rows]
 
 
-def set_category(sid: int, major: str, minor: str = "") -> None:
-    with get_conn() as c:
+def set_category(sid: int, major: str, minor: str = "") -> dict:
+    major = _clean(major)
+    minor = _clean(minor) if major else ""
+    with star_audit.transaction() as c:
         if not c.execute("SELECT 1 FROM stars WHERE id=?", (sid,)).fetchone():
             raise KeyError("星星不存在")
-        c.execute("UPDATE stars SET cat_major=?, cat_minor=? WHERE id=?", (_clean(major), _clean(minor) if major else "", sid))
-    log_event("star_category", id=sid, major=major, minor=minor)
+        c.execute("UPDATE stars SET cat_major=?, cat_minor=?, updated_at=? WHERE id=?",
+                  (major, minor, next_star_change(c), sid))
+        operation = star_audit.record(c, "star_category", id=sid, major=major, minor=minor)
+    return star_audit.finish({}, operation)
 
 
 def _clean(s) -> str:
@@ -170,6 +174,7 @@ def heuristic(tags: list[str]) -> tuple[str, str]:
 def _inherit_fused(c) -> int:
     """融合星继承成员里最多的类别。"""
     n = 0
+    stamp = None
     for r in c.execute(f"SELECT id, fused_from FROM stars WHERE {ACTIVE} AND cat_major='' AND fused_from!=''").fetchall():
         ids = [int(x) for x in json.loads(r["fused_from"] or "[]")]
         if not ids:
@@ -178,7 +183,9 @@ def _inherit_fused(c) -> int:
                          ids).fetchall()
         if rows:
             best = max({(x[0], x[1]) for x in rows}, key=lambda k: sum(1 for x in rows if (x[0], x[1]) == k))
-            c.execute("UPDATE stars SET cat_major=?, cat_minor=? WHERE id=?", (best[0], best[1], r["id"]))
+            stamp = stamp if stamp is not None else next_star_change(c)
+            c.execute("UPDATE stars SET cat_major=?, cat_minor=?, updated_at=? WHERE id=?", (*best, stamp, r["id"]))
+            star_audit.record(c, "star_category", id=r["id"], major=best[0], minor=best[1])
             n += 1
     return n
 
@@ -189,12 +196,18 @@ def _apply_merge(c, m: dict) -> int:
         return 0
     if fm in PRESET_CATEGORIES and not fn:
         return 0
+    stamp = next_star_change(c)
     if fn:
-        cur = c.execute(f"UPDATE stars SET cat_major=?, cat_minor=? WHERE {ACTIVE} AND cat_major=? AND cat_minor=?", (tm, tn, fm, fn))
+        cur = c.execute(f"UPDATE stars SET cat_major=?, cat_minor=?, updated_at=? WHERE {ACTIVE} AND cat_major=? AND cat_minor=?",
+                        (tm, tn, stamp, fm, fn))
     elif tn:
-        cur = c.execute(f"UPDATE stars SET cat_major=?, cat_minor=? WHERE {ACTIVE} AND cat_major=?", (tm, tn, fm))
+        cur = c.execute(f"UPDATE stars SET cat_major=?, cat_minor=?, updated_at=? WHERE {ACTIVE} AND cat_major=?",
+                        (tm, tn, stamp, fm))
     else:
-        cur = c.execute(f"UPDATE stars SET cat_major=? WHERE {ACTIVE} AND cat_major=?", (tm, fm))
+        cur = c.execute(f"UPDATE stars SET cat_major=?, updated_at=? WHERE {ACTIVE} AND cat_major=?", (tm, stamp, fm))
+    if cur.rowcount:
+        star_audit.record_event(c, "star_category_merge", from_major=fm, from_minor=fn, to_major=tm, to_minor=tn,
+                                count=cur.rowcount)
     return cur.rowcount
 
 
@@ -213,7 +226,7 @@ def _organize(cfg: dict | None, use_llm: bool, fuse: bool, max_batches: int, mer
             res["fused"] = len(fusion.auto_fuse(cfg, force=True))
         except Exception as e:  # noqa: BLE001
             res["errors"].append(f"融合：{e}")
-    with get_conn() as c:
+    with star_audit.transaction() as c:
         res["assigned"] += _inherit_fused(c)
     model_cfg = maintenance.model_config(cfg)
     llm_ok = use_llm and maintenance.llm_ready(cfg)
@@ -254,7 +267,8 @@ def _organize(cfg: dict | None, use_llm: bool, fuse: bool, max_batches: int, mer
             break
         res["batches"] += 1
         res["by_llm"] = True
-        with get_conn() as c:
+        with star_audit.transaction() as c:
+            stamp = None
             for a in out.get("assign") or []:
                 try:
                     sid = int(a.get("id"))
@@ -271,9 +285,12 @@ def _organize(cfg: dict | None, use_llm: bool, fuse: bool, max_batches: int, mer
                 tags = stars._norm_tags(old_tags + new_tags)
                 changed_cat = bool(major and not row["cat_major"])
                 if changed_cat or tags != old_tags:
+                    stamp = stamp if stamp is not None else next_star_change(c)
+                    result_major = major if changed_cat else row["cat_major"]
+                    result_minor = minor if changed_cat else row["cat_minor"]
                     c.execute("UPDATE stars SET cat_major=?, cat_minor=?, tags=?, updated_at=? WHERE id=?",
-                              (major if changed_cat else row["cat_major"], minor if changed_cat else row["cat_minor"],
-                               json.dumps(tags, ensure_ascii=False), time.time(), sid))
+                              (result_major, result_minor, json.dumps(tags, ensure_ascii=False), stamp, sid))
+                    star_audit.record(c, "star_metadata", id=sid, major=result_major, minor=result_minor, tags=tags)
                     res["assigned"] += changed_cat
                     if tags != old_tags:
                         stars._index(c, sid, row["content"], row["summary"], tags)
@@ -282,16 +299,22 @@ def _organize(cfg: dict | None, use_llm: bool, fuse: bool, max_batches: int, mer
                 if isinstance(m, dict):
                     res["merged"] += _apply_merge(c, m)
     if not res["by_llm"]:
-        with get_conn() as c:
+        with star_audit.transaction() as c:
+            stamp = None
             for r in c.execute(f"SELECT id, tags FROM stars WHERE {ACTIVE} AND cat_major=''").fetchall():
                 mj, mn = heuristic(json.loads(r["tags"] or "[]"))
                 if mj:
-                    c.execute("UPDATE stars SET cat_major=?, cat_minor=? WHERE id=?", (_clean(mj), _clean(mn), r["id"]))
+                    stamp = stamp if stamp is not None else next_star_change(c)
+                    mj, mn = _clean(mj), _clean(mn)
+                    c.execute("UPDATE stars SET cat_major=?, cat_minor=?, updated_at=? WHERE id=?", (mj, mn, stamp, r["id"]))
+                    star_audit.record(c, "star_category", id=r["id"], major=mj, minor=mn)
                     res["assigned"] += 1
     res["categories"] = len({x["major"] for x in categories()})
     res["pending"] = pending_classification()
+    with star_audit.transaction() as c:
+        operation = star_audit.record_event(c, "organize", **{k: v for k, v in res.items() if v})
+    res = star_audit.finish(res, operation)
     config.update_state(last_organize={"t": time.time(), **{k: v for k, v in res.items() if k != "errors"}})
-    log_event("organize", **{k: v for k, v in res.items() if v})
     return res
 
 

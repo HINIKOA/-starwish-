@@ -1,5 +1,5 @@
 // 星愿 StarWish —— 技能进化模块页面
-import { saveProtectedSettings } from "./owner-settings.js";
+import { fetchOwnerAware, saveProtectedSettings } from "./owner-settings.js";
 
 // 事件时间：优先用 Unix 时间戳按本机时区显示，避免显示成 UTC
 const evTime = (x) => (x && x.t ? new Date(x.t * 1000).toLocaleString("zh-CN", { hour12: false }) : String((x && x.ts) || "").replace("T", " ").slice(0, 19));
@@ -10,7 +10,7 @@ const fmtDate = (t) => (t ? new Date(t * 1000).toLocaleString("zh-CN", { hour12:
 async function api(path, opts = {}) {
   const o = { ...opts, headers: { ...(opts.headers || {}) } };
   if (o.body && typeof o.body !== "string") { o.body = JSON.stringify(o.body); o.headers["Content-Type"] = "application/json"; }
-  const r = await fetch(path, o);
+  const r = await fetchOwnerAware(path, o);
   let d = null; try { d = await r.json(); } catch { d = null; }
   if (!r.ok) {
     const error = new Error((d && (d.detail || d.message)) || `HTTP ${r.status}`);

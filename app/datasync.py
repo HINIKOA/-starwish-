@@ -10,21 +10,28 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import os
 import shutil
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-from . import config, core, stars, sync
-from .db import get_conn, log_event
+from . import config, core, star_audit, stars, sync
+from .core.store import write_lock
+from .db import STAR_CHANGED, get_conn, log_event
+from .file_mutex import file_mutex
+from .http_read import read_with_retry
 from .snapshot_guard import soul_guard
 
 CST = timezone(timedelta(hours=8))     # Asia/Shanghai（无夏令时；不依赖 tzdata，Windows 也准）
-CHANGED = "MAX(created_at, COALESCE(updated_at, 0), COALESCE(deleted_at, 0))"
+CHANGED = STAR_CHANGED
 FIELDS = ("uid", "content", "summary", "tags", "created_at", "updated_at", "importance", "boost", "source", "session",
           "deleted_at", "generation", "cat_major", "cat_minor", "recall_count", "last_recalled_at")
 
@@ -32,10 +39,7 @@ FIELDS = ("uid", "content", "summary", "tags", "created_at", "updated_at", "impo
 # ---------------- 增量导出 / 合并 ----------------
 def ensure_uids() -> int:
     with get_conn() as c:
-        rows = c.execute("SELECT id FROM stars WHERE uid=''").fetchall()
-        for r in rows:
-            c.execute("UPDATE stars SET uid=? WHERE id=?", (uuid.uuid4().hex, r["id"]))
-    return len(rows)
+        return c.execute("UPDATE stars SET uid=lower(hex(randomblob(16))) WHERE uid=''").rowcount
 
 
 @soul_guard()
@@ -53,59 +57,129 @@ def export_delta(since: float = 0) -> dict:
                                        "updated_at": cr.get("updated_at")}}
 
 
-def _changed(d: dict) -> float:
-    return max(float(d.get("created_at") or 0), float(d.get("updated_at") or 0), float(d.get("deleted_at") or 0))
+def _timestamp(value, *, default=None):
+    if value is None:
+        return default
+    try:
+        stamp = float(value)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError("增量时间戳必须是有效数字") from exc
+    if not math.isfinite(stamp) or stamp < 0:
+        raise ValueError("增量时间戳必须是有限的非负数字")
+    return stamp
+
+
+def _tags(raw) -> tuple[list[str], bool]:
+    if raw is None:
+        return [], False
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return [], True
+    if not isinstance(raw, list):
+        return [], True
+    texts = [tag for tag in raw if isinstance(tag, str)]
+    return stars._norm_tags(texts), len(texts) != len(raw)
+
+
+def _incoming_core(delta: dict) -> tuple[int, dict[str, str]]:
+    cd = delta.get("core")
+    if cd is None:
+        return 0, {}
+    if not isinstance(cd, dict):
+        raise ValueError("增量核心记忆必须是对象")
+    sections = cd.get("sections", {})
+    if not isinstance(sections, dict):
+        raise ValueError("增量核心记忆分区必须是对象")
+    incoming = {}
+    for name, value in sections.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise ValueError("增量核心记忆分区必须是文本")
+        if value.strip():
+            section = core.norm_section(name)
+            normalized = value.strip()
+            if section in incoming and incoming[section] != normalized:
+                raise ValueError("增量中同一核心分区包含不同内容")
+            incoming[section] = normalized
+    return int(cd.get("rev") or 0), incoming
+
+
+def _import_star(conn, record: dict, source: str) -> tuple[str, bool]:
+    if not isinstance(record, dict):
+        raise ValueError("增量星星必须是对象")
+    uid, body = record.get("uid"), record.get("content")
+    if not isinstance(uid, str) or not uid or not isinstance(body, str) or not body.strip():
+        raise ValueError("增量星星缺少有效 UID 或正文")
+    summary = record.get("summary") or ""
+    if not isinstance(summary, str):
+        raise ValueError("增量星星摘要必须是文本")
+    tags, repaired = _tags(record.get("tags"))
+    encoded_tags = json.dumps(tags, ensure_ascii=False)
+    created = _timestamp(record.get("created_at"), default=0.0)
+    updated = _timestamp(record.get("updated_at"))
+    deleted = _timestamp(record.get("deleted_at"))
+    changed = max(created, updated or 0, deleted or 0)
+    importance = int(record.get("importance") or 3)
+    boost = float(record.get("boost") or 1.0)
+    if not math.isfinite(boost):
+        raise ValueError("增量星星亮度必须是有限数字")
+    major, minor = record.get("cat_major") or "", record.get("cat_minor") or ""
+    generation = int(record.get("generation") or 0)
+    row = conn.execute(f"SELECT id, content, summary, {CHANGED} AS changed FROM stars WHERE uid=?", (uid,)).fetchone()
+    if row is None:
+        sid = conn.execute("""INSERT INTO stars(uid, content, summary, tags, created_at, updated_at, importance, boost,
+                             source, session, deleted_at, generation, cat_major, cat_minor, hash)
+                             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           (uid, body, summary, encoded_tags, created, updated, importance, boost,
+                            record.get("source") or source, record.get("session") or "", deleted, generation,
+                            major, minor, stars._hash(body))).lastrowid
+        result = "added"
+    elif changed > float(row["changed"] or 0):
+        sid = row["id"]
+        if body != row["content"] or summary != row["summary"]:
+            conn.execute("DELETE FROM star_archive_refs WHERE star_id=?", (sid,))
+            conn.execute("DELETE FROM embeddings WHERE star_id=?", (sid,))
+        conn.execute("""UPDATE stars SET content=?, summary=?, tags=?, updated_at=?, importance=?, boost=?,
+                        deleted_at=?, generation=?, cat_major=?, cat_minor=?, hash=? WHERE id=?""",
+                     (body, summary, encoded_tags, changed, importance, boost, deleted, generation,
+                      major, minor, stars._hash(body), sid))
+        result = "updated"
+    else:
+        return "skipped", repaired
+    stars._index(conn, sid, body, summary, tags)
+    return result, repaired
 
 
 @soul_guard()
 def import_delta(delta: dict, source: str = "sync") -> dict:
     if not isinstance(delta, dict) or delta.get("format") != "starwish-delta-1":
         raise ValueError("不是星愿的增量数据")
-    added = updated = skipped = 0
-    for d in delta.get("stars") or []:
-        uid = str(d.get("uid") or "")
-        if not uid or not str(d.get("content") or "").strip():
-            skipped += 1
-            continue
-        with get_conn() as c:
-            r = c.execute(f"SELECT id, content, summary, {CHANGED} AS changed FROM stars WHERE uid=?", (uid,)).fetchone()
-            tags = d.get("tags") if isinstance(d.get("tags"), str) else json.dumps(d.get("tags") or [], ensure_ascii=False)
-            if r is None:
-                cur = c.execute("INSERT INTO stars(uid, content, summary, tags, created_at, updated_at, importance, boost, source, session, "
-                                "deleted_at, generation, cat_major, cat_minor, hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                                (uid, d["content"], d.get("summary") or "", tags, float(d.get("created_at") or time.time()),
-                                 d.get("updated_at"), int(d.get("importance") or 3), float(d.get("boost") or 1.0),
-                                 d.get("source") or source, d.get("session") or "", d.get("deleted_at"), int(d.get("generation") or 0),
-                                 d.get("cat_major") or "", d.get("cat_minor") or "", stars._hash(d["content"])))
-                sid = cur.lastrowid
-                added += 1
-            elif _changed(d) > float(r["changed"] or 0):
-                sid = r["id"]
-                if d["content"] != r["content"] or (d.get("summary") or "") != r["summary"]:
-                    c.execute("DELETE FROM star_archive_refs WHERE star_id=?", (sid,))
-                c.execute("UPDATE stars SET content=?, summary=?, tags=?, updated_at=?, importance=?, boost=?, deleted_at=?, "
-                          "cat_major=?, cat_minor=?, hash=? WHERE id=?",
-                          (d["content"], d.get("summary") or "", tags, d.get("updated_at"), int(d.get("importance") or 3),
-                           float(d.get("boost") or 1.0), d.get("deleted_at"), d.get("cat_major") or "", d.get("cat_minor") or "",
-                           stars._hash(d["content"]), sid))
-                updated += 1
-            else:
-                skipped += 1
-                continue
-            stars._index(c, sid, d["content"], d.get("summary") or "", json.loads(tags))
-    core_res = None
-    cd = delta.get("core") or {}
-    if cd.get("sections") and int(cd.get("rev") or 0) > int(core.load_core().get("rev") or 0):
-        # 走「提案」：自动同步通道不直接改核心记忆
-        for sec, content in cd["sections"].items():
-            if content and content.strip() != str(core.sections_of(core.load_core()).get(core.norm_section(sec)) or "").strip():
-                try:
-                    core.create_proposal(sec, content, reason="来自同步：另一台设备上的核心记忆较新", source=source, mode="replace")
-                    core_res = "proposed"
-                except Exception:
-                    pass
-    log_event("sync_import", source=source, added=added, updated=updated, skipped=skipped)
-    return {"added": added, "updated": updated, "skipped": skipped, "core": core_res}
+    rows = delta.get("stars", [])
+    if not isinstance(rows, list):
+        raise ValueError("增量星星必须是数组")
+    rev, incoming = _incoming_core(delta)
+    result = {"added": 0, "updated": 0, "skipped": 0, "core": None, "repaired_tags": 0}
+    events = []
+    with (write_lock() if incoming else nullcontext()):
+        # Resolve any pending core write before taking the SQLite write transaction.
+        local = core.load_core() if incoming else None
+        with star_audit.transaction() as conn:
+            for record in rows:
+                status, repaired = _import_star(conn, record, source)
+                result[status] += 1
+                result["repaired_tags"] += int(repaired)
+            if local is not None and rev > int(local.get("rev") or 0):
+                current = core.sections_of(local)
+                for section, text in incoming.items():
+                    if text != current[section].strip():
+                        core.create_proposal(section, text, reason="来自同步：另一台设备上的核心记忆较新",
+                                             source=source, mode="replace", conn=conn,
+                                             emit=lambda event, **data: events.append((event, data)))
+                        result["core"] = "proposed"
+            events.append(("sync_import", {"source": source, **result}))
+            operation = star_audit.record_batch(conn, events)
+    return star_audit.finish(result, operation)
 
 
 def _encode(delta: dict, passphrase: str) -> tuple[bytes, str]:
@@ -148,8 +222,14 @@ def _delta_dav(cfg) -> DeltaDAV:
     return DeltaDAV(w["url"], w.get("user", ""), w.get("password", ""), (w.get("remote_dir") or "starwish").strip("/") + "/deltas")
 
 
+@soul_guard()
 def webdav_incremental() -> dict:
     """只上传水位线之后的变化；没有变化就不上传。成功后才推进水位线。"""
+    with file_mutex(config.SOUL_DIR / ".webdav.lock", timeout=120):
+        return _webdav_incremental()
+
+
+def _webdav_incremental() -> dict:
     cfg = config.load_config()
     if not cfg["webdav"].get("url"):
         raise ValueError("未配置 WebDAV 地址")
@@ -161,7 +241,7 @@ def webdav_incremental() -> dict:
         return {"ok": True, "uploaded": False, "stars": 0, "reason": "没有新的变化"}
     pw = cfg["webdav"].get("passphrase", "")
     data, ext = _encode(delta, pw)
-    name = f"delta-{datetime.now(CST).strftime('%Y%m%dT%H%M%S')}-{int(delta['until'])}{ext}"
+    name = f"delta-{datetime.now(CST).strftime('%Y%m%dT%H%M%S%f')}-{uuid.uuid4().hex}{ext}"
     dav = _delta_dav(cfg)
     dav.ensure_dir()
     dav.put(name, data)
@@ -185,41 +265,84 @@ def webdav_pull_deltas() -> dict:
 
 
 # ---------------- 云服务器（自己服务器上的星愿） ----------------
-def _cloud(cfg) -> tuple[str, dict]:
-    d = cfg.get("data") or {}
-    url = str(d.get("cloud_url") or "").rstrip("/")
+def _cloud_endpoint(url: str) -> str:
     if not url:
         raise ValueError("未配置云服务器地址")
-    h = {"Content-Type": "application/json"}
+    if any(ch.isspace() or ord(ch) < 32 for ch in url) or "\\" in url:
+        raise ValueError("云服务器地址包含无效字符")
+    parsed = urlsplit(url)
+    # Access the port explicitly so malformed or out-of-range ports are rejected.
+    _ = parsed.port
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise ValueError("云服务器地址只能包含协议、主机、端口和可选路径")
+    if parsed.scheme != "https":
+        try:
+            loopback = ipaddress.ip_address(parsed.hostname).is_loopback
+        except ValueError:
+            loopback = False
+        if parsed.scheme != "http" or not loopback:
+            raise ValueError("远程云服务器必须使用 HTTPS；明文 HTTP 仅允许本机回环 IP")
+    return urlunsplit((parsed.scheme, parsed.netloc.lower(), parsed.path.rstrip("/"), "", ""))
+
+
+def _cloud(cfg) -> tuple[str, dict]:
+    d = cfg.get("data") or {}
+    url = _cloud_endpoint(str(d.get("cloud_url") or "").strip())
+    headers = {"Content-Type": "application/json"}
     if d.get("cloud_token"):
-        h["Authorization"] = "Bearer " + d["cloud_token"]
-    return url, h
+        headers["Authorization"] = "Bearer " + d["cloud_token"]
+    return url, headers
 
 
+def _cloud_request(method: str, endpoint: str, **kwargs) -> requests.Response:
+    with requests.Session() as session:
+        session.trust_env = False
+
+        def send():
+            return session.request(method, endpoint, allow_redirects=False, **kwargs)
+
+        return read_with_retry(send) if method == "GET" else send()
+
+
+def _cloud_since(operation: str, url: str) -> float:
+    state = config.load_state()
+    key = f"cloud_{operation}_since"
+    recorded = state.get(f"cloud_{operation}_target")
+    if recorded and recorded != url:
+        return 0.0
+    return _timestamp(state.get(key), default=0.0)
+
+
+@soul_guard()
 def cloud_push(timeout: float = 60) -> dict:
-    cfg = config.load_config()
-    url, h = _cloud(cfg)
-    since = float(config.load_state().get("cloud_push_since") or 0)
-    delta = export_delta(since)
-    r = requests.post(url + "/api/sync/delta", data=json.dumps(delta, ensure_ascii=False).encode("utf-8"), headers=h, timeout=timeout)
-    if r.status_code != 200:
-        raise RuntimeError(f"推送失败：HTTP {r.status_code} {r.text[:200]}")
-    config.update_state(cloud_push_since=delta["until"], last_cloud_push=time.time())
-    return {"ok": True, "pushed": len(delta["stars"]), "remote": r.json()}
+    with file_mutex(config.SOUL_DIR / ".cloud.lock", timeout=timeout + 10):
+        url, headers = _cloud(config.load_config())
+        delta = export_delta(_cloud_since("push", url))
+        response = _cloud_request("POST", url + "/api/sync/delta", json=delta, headers=headers, timeout=timeout)
+        if response.status_code != 200:
+            raise RuntimeError(f"推送失败：HTTP {response.status_code}")
+        ack = response.json()
+        if not isinstance(ack, dict):
+            raise ValueError("云服务器没有返回有效的增量接收结果")
+        config.update_state(cloud_push_since=delta["until"], cloud_push_target=url, last_cloud_push=time.time())
+        return {"ok": True, "pushed": len(delta["stars"]), "remote": ack}
 
 
+@soul_guard()
 def cloud_pull(timeout: float = 60) -> dict:
-    cfg = config.load_config()
-    url, h = _cloud(cfg)
-    since = float(config.load_state().get("cloud_pull_since") or 0)
-    r = requests.get(url + "/api/sync/delta", params={"since": since}, headers=h, timeout=timeout)
-    if r.status_code != 200:
-        raise RuntimeError(f"拉取失败：HTTP {r.status_code} {r.text[:200]}")
-    delta = r.json()
-    res = import_delta(delta, source="cloud")
-    # 拉回来的星会让本机的「变化时间」变新——推送水位线不必为它们再推一次
-    config.update_state(cloud_pull_since=float(delta.get("until") or since), last_cloud_pull=time.time())
-    return {"ok": True, **res}
+    with file_mutex(config.SOUL_DIR / ".cloud.lock", timeout=timeout + 10):
+        url, headers = _cloud(config.load_config())
+        since = _cloud_since("pull", url)
+        response = _cloud_request("GET", url + "/api/sync/delta", params={"since": since}, headers=headers, timeout=timeout)
+        if response.status_code != 200:
+            raise RuntimeError(f"拉取失败：HTTP {response.status_code}")
+        delta = response.json()
+        if not isinstance(delta, dict):
+            raise ValueError("云服务器没有返回有效的增量数据")
+        until = _timestamp(delta.get("until"), default=since)
+        res = import_delta(delta, source="cloud")
+        config.update_state(cloud_pull_since=max(since, until), cloud_pull_target=url, last_cloud_pull=time.time())
+        return {"ok": True, **res}
 
 
 def cloud_sync() -> dict:
@@ -228,17 +351,22 @@ def cloud_sync() -> dict:
 
 def cloud_check(url: str = "", token: str = "") -> dict:
     cfg = config.load_config()
-    url = (url or (cfg.get("data") or {}).get("cloud_url") or "").rstrip("/")
-    token = token if token and not token.startswith("****") else (cfg.get("data") or {}).get("cloud_token", "")
-    r = requests.get(url + "/api/health", timeout=10)
-    h = r.json()
-    if h.get("app") != "starwish":
+    saved, headers = _cloud(cfg)
+    if url and _cloud_endpoint(url.strip()) != saved:
+        raise ValueError("先保存该云服务器地址，再检测连接")
+    if token and not token.startswith("****"):
+        headers["Authorization"] = "Bearer " + token
+    health = _cloud_request("GET", saved + "/api/health", timeout=10)
+    if health.status_code != 200:
+        raise RuntimeError(f"连接检测失败：HTTP {health.status_code}")
+    info = health.json()
+    if not isinstance(info, dict) or info.get("app") != "starwish":
         raise RuntimeError("这个地址不是星愿")
-    r2 = requests.get(url + "/api/sync/delta", params={"since": time.time() + 3600},
-                      headers={"Authorization": "Bearer " + token} if token else {}, timeout=10)
-    if r2.status_code != 200:
+    check = _cloud_request("GET", saved + "/api/sync/delta", params={"since": time.time() + 3600},
+                           headers=headers, timeout=10)
+    if check.status_code != 200:
         raise RuntimeError("主人令牌不对，或云服务器没有设置主人令牌（远程访问必须设置）")
-    return {"ok": True, "version": h.get("version")}
+    return {"ok": True, "version": info.get("version")}
 
 
 # ---------------- 本地备份 ----------------
@@ -379,7 +507,7 @@ def reset_data() -> dict:
     """重置：先做一次本地快照（可恢复），再清空星星、提案、向量、任务与核心记忆。设置保留。"""
     snap = sync.local_snapshot()
     with get_conn() as c:
-        for t in ("stars", "proposals", "embeddings", "star_archive_refs"):
+        for t in ("stars", "proposals", "embeddings", "star_archive_refs", "star_add_audit"):
             c.execute(f"DELETE FROM {t}")
         for t in ("jobs", "watch_tasks", "watch_fragments"):
             try:

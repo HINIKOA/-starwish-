@@ -90,7 +90,7 @@ def main():
     print("== 1. 改名为「星愿记忆」")
     hits = []
     for p in ROOT.rglob("*"):
-        if p.is_file() and not any(x in p.parts for x in (".git", "models", "build", "dist", "soul", "__pycache__", "vendor")) \
+        if p.is_file() and not any(x in p.parts for x in (".git", "models", "build", "dist", "soul", "__pycache__", "vendor", "graphflow-out")) \
                 and p.suffix in (".py", ".js", ".html", ".css", ".md", ".txt", ".bat", ".sh", ".json", ".c", ".rc") and p.name not in ("desktop_test.py", "CHANGELOG.md"):
             t = p.read_text("utf-8", errors="ignore")
             if re.search("星魂|SoulStar|soulstar|SOULSTAR", t.replace("原名「星魂」", "")):
@@ -99,7 +99,6 @@ def main():
     idx = c.get("/").text
     check("首页标题是「星愿记忆」", "<title>星愿记忆" in idx and "星愿记忆 <small>StarWish" in idx)
     check("health 返回 app=starwish", c.get("/api/health").json()["app"] == "starwish")
-    check("MCP 服务名改为 starwish", 'MCPServer("starwish"' in (ROOT / "mcp_server.py").read_text("utf-8"))
 
     print("== 2. 软件图标")
     check("assets/starwish.ico 含 16~256 多尺寸", (ROOT / "assets" / "starwish.ico").read_bytes()[4] >= 6)
@@ -174,25 +173,32 @@ def main():
           protocols["openai"] == protocols["custom"] == "responses" and
           protocols["deepseek"] == "openai" and protocols["anthropic"] == "anthropic")
 
-    # 拉取模型：地址少了 /v1 自动补上
-    r = c.post("/api/providers/models", json={"base_url": UP, "api_key": KEY}).json()
-    check("同步模型：地址少了 /v1 时自动补上", r.get("fixed_base_url") == UP + "/v1" and len(r["models"]) >= 4)
-    kinds = {m["id"]: m["kind"] for m in r["models"]}
+    # 拉取模型：绑定已保存的服务商，地址少了 /v1 自动补上。
+    draft = {"id": "fixture-openai", "name": "OpenAI mock", "protocol": "openai",
+             "base_url": UP, "api_key": KEY}
+    fixture_providers = [draft, dict(draft, id="fixture-anthropic", protocol="anthropic"),
+                         dict(draft, id="fixture-offline", base_url="http://127.0.0.1:1/v1")]
+    check("保存合成服务商", c.put("/api/settings", json={"providers": fixture_providers}).status_code == 200)
+    r = c.post("/api/providers/models", json={"id": draft["id"]}).json()
+    check("同步模型：地址少了 /v1 时自动补上", r.get("fixed_base_url") == UP + "/v1" and len(r.get("models", [])) >= 4, str(r))
+    kinds = {m["id"]: m["kind"] for m in r.get("models", [])}
     check("自动识别模型类型（对话 / 识图 / 向量）", kinds["deepseek-chat"] == "chat" and kinds["qwen-vl-max"] == "vision" and kinds["text-embedding-v4"] == "embedding")
     check("语音合成等非对话模型标为「其他」", kinds["cosyvoice-v2"] == "other")
-    bad = c.post("/api/providers/check", json={"base_url": UP + "/v1", "api_key": "sk-wrong"})
+    bad = c.post("/api/providers/check", json={"id": draft["id"], "api_key": "sk-wrong"})
     check("检测：Key 错误时说清楚原因", bad.status_code == 400 and "API Key 不对" in bad.json()["detail"])
-    bad2 = c.post("/api/providers/check", json={"base_url": "http://127.0.0.1:1/v1", "api_key": KEY})
+    bad2 = c.post("/api/providers/check", json={"id": "fixture-offline"})
     check("检测：地址不通时提示检查地址 / 网络", bad2.status_code == 400 and "连不上" in bad2.json()["detail"])
-    ok = c.post("/api/providers/check", json={"base_url": UP + "/v1", "api_key": KEY}).json()
+    ok = c.post("/api/providers/check", json={"id": draft["id"]}).json()
     check("检测：只验证 Key 时报告可用模型数", ok["ok"] and "可用模型" in ok["msg"])
-    ok2 = c.post("/api/providers/check", json={"base_url": UP + "/v1", "api_key": KEY, "model": "deepseek-chat"}).json()
-    check("检测单个对话模型：真的发一句话", ok2["ok"] and ok2["reply"] == "好" and ("chat", "deepseek-chat") in CALLS)
-    ok3 = c.post("/api/providers/check", json={"base_url": UP + "/v1", "api_key": KEY, "model": "text-embedding-v4"}).json()
-    check("检测向量模型：走 /embeddings 并报维度", ok3["ok"] and "32 维" in ok3["msg"])
-    bad3 = c.post("/api/providers/check", json={"base_url": UP + "/v1", "api_key": KEY, "model": "bad-model"})
+    draft["base_url"] = r.get("fixed_base_url", UP)
+    check("保存同步模型后补全的服务商地址", c.put("/api/settings", json={"providers": fixture_providers}).status_code == 200)
+    ok2 = c.post("/api/providers/check", json={"id": draft["id"], "model": "deepseek-chat"}).json()
+    check("检测单个对话模型：真的发一句话", ok2.get("ok") and ok2["reply"] == "好" and ("chat", "deepseek-chat") in CALLS, str(ok2))
+    ok3 = c.post("/api/providers/check", json={"id": draft["id"], "model": "text-embedding-v4"}).json()
+    check("检测向量模型：走 /embeddings 并报维度", ok3.get("ok") and "32 维" in ok3["msg"], str(ok3))
+    bad3 = c.post("/api/providers/check", json={"id": draft["id"], "model": "bad-model"})
     check("检测：模型名不对时提示", bad3.status_code == 400 and "模型名" in bad3.json()["detail"])
-    ok4 = c.post("/api/providers/check", json={"base_url": UP, "api_key": KEY, "protocol": "anthropic", "model": "claude-x"}).json()
+    ok4 = c.post("/api/providers/check", json={"id": "fixture-anthropic", "model": "claude-x"}).json()
     check("Anthropic 协议检测", ok4["ok"])
 
     # 保存服务商 + 默认模型 → 映射到各模块

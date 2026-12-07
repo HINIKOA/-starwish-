@@ -41,6 +41,19 @@ class CoreLockedError(Exception):
     pass
 
 
+class CoreEditPendingError(RuntimeError):
+    """The durable edit intent exists, but its delivery is not confirmed."""
+
+    def __init__(self, rev: int, operation_id: str):
+        self.rev = rev
+        self.operation_id = operation_id
+        super().__init__(f"核心修改 r{rev} 已提交，待恢复并补记审计，请勿重复提交。")
+
+    def result(self) -> dict:
+        return {"committed": True, "audit_pending": True, "rev": self.rev,
+                "operation_id": self.operation_id}
+
+
 class ConfirmRequiredError(Exception):
     pass
 

@@ -26,6 +26,7 @@ from fastapi import FastAPI, Header, HTTPException, Request  # noqa: E402
 from fastapi.responses import StreamingResponse  # noqa: E402
 
 KEY = "sk-up-1234567890"
+PROXY_KEY = "synthetic-proxy-token"
 LAST: dict = {}
 
 
@@ -151,7 +152,8 @@ def main():
     from app.eye import engine
     from app.server import app
 
-    c = TestClient(app)
+    config.update_config({"proxy": {"proxy_key": PROXY_KEY}})
+    c = TestClient(app, headers={"Authorization": f"Bearer {PROXY_KEY}"})
 
     print("== 1. 请求格式转换")
     body = {"model": "m", "max_tokens": 100, "temperature": 0.3, "stop": "END", "stream": True,

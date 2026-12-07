@@ -14,6 +14,7 @@ import httpx
 
 from .. import config
 from ..db import log_event
+from ..http_read import read_with_retry
 
 # 两个本地档位：都用 Xenova 导出的 ONNX（输出 last_hidden_state，取 CLS 再归一化）
 LOCAL = {
@@ -134,22 +135,27 @@ def _urls(rel: str, ecfg: dict, repo: str) -> list[str]:
 
 
 def _fetch(url: str, dest: Path, name: str, done_before: int, total: int) -> int:
+    return read_with_retry(lambda: _fetch_once(url, dest, name, done_before, total))
+
+
+def _fetch_once(url: str, dest: Path, name: str, done_before: int, total: int) -> int:
     tmp = dest.with_suffix(dest.suffix + ".part")
     n = 0
-    with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=180)) as r:
-        if r.status_code >= 400:
-            raise RuntimeError(f"HTTP {r.status_code}")
-        if "text/html" in (r.headers.get("content-type") or ""):
-            raise RuntimeError("拿到的是网页不是模型（可能被拦截了）")
-        with open(tmp, "wb") as f:  # 边下边写，大模型不占内存
-            for chunk in r.iter_bytes(1 << 20):
-                f.write(chunk)
-                n += len(chunk)
-                _job(name, done=done_before + n, total=total)
-    if n < 1000:
+    try:
+        with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=180)) as r:
+            r.raise_for_status()
+            if "text/html" in (r.headers.get("content-type") or ""):
+                raise RuntimeError("拿到的是网页不是模型（可能被拦截了）")
+            with open(tmp, "wb") as f:  # 边下边写，大模型不占内存
+                for chunk in r.iter_bytes(1 << 20):
+                    f.write(chunk)
+                    n += len(chunk)
+                    _job(name, done=done_before + n, total=total)
+        if n < 1000:
+            raise RuntimeError("下载的文件太小")
+        tmp.replace(dest)
+    finally:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError("下载的文件太小")
-    tmp.replace(dest)
     return n
 
 

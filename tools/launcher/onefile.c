@@ -1,6 +1,6 @@
 /* 星愿记忆-windows-amd64.exe —— 单文件版启动器。
  *
- * 文件结构：[本程序] [zip 负载] [尾部 64 字节：魔数 + 偏移 + 大小 + 版本标签]
+ * 文件结构：[本程序] [zip 负载] [包尾 64 字节] [可选签名对齐与证书表]
  *
  * 启动流程：
  *   1. 读取自身尾部，得到负载位置与版本标签（版本号 + 内容哈希）。
@@ -24,6 +24,7 @@
 #include <commctrl.h>
 #include <wchar.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include "miniz/miniz.h"
@@ -39,6 +40,98 @@ typedef struct {
     char tag[40];
 } Trailer;
 #pragma pack(pop)
+
+static int read_at(HANDLE f, uint64_t offset, void *out, DWORD size) {
+    LARGE_INTEGER pos;
+    DWORD got = 0;
+    pos.QuadPart = (LONGLONG)offset;
+    return SetFilePointerEx(f, pos, NULL, FILE_BEGIN) &&
+           ReadFile(f, out, size, &got, NULL) && got == size;
+}
+
+/* The certificate directory points to file bytes, not a mapped RVA. */
+static int pe_payload_bounds(HANDLE f, uint64_t total, uint64_t *start,
+                             uint64_t *boundary, unsigned *max_pad) {
+    IMAGE_DOS_HEADER dos;
+    IMAGE_FILE_HEADER coff;
+    IMAGE_OPTIONAL_HEADER64 opt;
+    DWORD signature;
+    if (!read_at(f, 0, &dos, sizeof dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        dos.e_lfanew < (LONG)sizeof dos) return 0;
+    uint64_t pe = (uint64_t)dos.e_lfanew;
+    if (!read_at(f, pe, &signature, sizeof signature) || signature != IMAGE_NT_SIGNATURE ||
+        !read_at(f, pe + sizeof signature, &coff, sizeof coff) ||
+        coff.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        coff.NumberOfSections < 1 || coff.NumberOfSections > 96) return 0;
+    uint64_t opt_start = pe + sizeof signature + sizeof coff;
+    uint64_t section_start = opt_start + coff.SizeOfOptionalHeader;
+    size_t dir_start = offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory);
+    DWORD opt_size = coff.SizeOfOptionalHeader < sizeof opt ? coff.SizeOfOptionalHeader : sizeof opt;
+    if (opt_size < dir_start || !read_at(f, opt_start, &opt, opt_size) ||
+        opt.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        opt.NumberOfRvaAndSizes > (coff.SizeOfOptionalHeader - dir_start) / sizeof(IMAGE_DATA_DIRECTORY) ||
+        opt.SizeOfHeaders < section_start + coff.NumberOfSections * sizeof(IMAGE_SECTION_HEADER) ||
+        opt.SizeOfHeaders > total) return 0;
+    *start = opt.SizeOfHeaders;
+    for (unsigned i = 0; i < coff.NumberOfSections; i++) {
+        IMAGE_SECTION_HEADER section;
+        if (!read_at(f, section_start + i * sizeof section, &section, sizeof section)) return 0;
+        if (!section.SizeOfRawData) continue;
+        uint64_t end = (uint64_t)section.PointerToRawData + section.SizeOfRawData;
+        if (section.PointerToRawData < opt.SizeOfHeaders || end > total) return 0;
+        if (end > *start) *start = end;
+    }
+    *boundary = total;
+    *max_pad = 0;
+    if (opt.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_SECURITY) return 1;
+    IMAGE_DATA_DIRECTORY security = opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY];
+    uint64_t cert = security.VirtualAddress, size = security.Size;
+    if (!cert && !size) return 1;
+    if (cert < *start || (cert & 7) || size < 8 || (size & 7) || cert + size != total) return 0;
+    uint64_t pos = cert;
+    for (unsigned i = 0; i < 256; i++) {
+        struct { DWORD length; WORD revision, kind; } entry;
+        if (!read_at(f, pos, &entry, sizeof entry) || entry.length <= sizeof entry ||
+            (entry.revision != 0x100 && entry.revision != 0x200) || entry.kind != 2) return 0;
+        pos += ((uint64_t)entry.length + 7) & ~(uint64_t)7;
+        if (pos == total) {
+            *boundary = cert;
+            *max_pad = 7;
+            return 1;
+        }
+        if (pos > total - sizeof entry) return 0;
+    }
+    return 0;
+}
+
+static int valid_tag(const char tag[40]) {
+    unsigned i;
+    for (i = 0; i < 40 && tag[i]; i++) {
+        char c = tag[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || (i && (c == '-' || c == '_' || c == '.')))) return 0;
+    }
+    if (i == 0 || i == 40) return 0;
+    for (; i < 40; i++) if (tag[i]) return 0;
+    return 1;
+}
+
+static int read_package_trailer(HANDLE f, uint64_t total, Trailer *t) {
+    uint64_t start, boundary;
+    unsigned max_pad;
+    if (!pe_payload_bounds(f, total, &start, &boundary, &max_pad)) return 0;
+    unsigned char tail[sizeof(*t) + 7];
+    DWORD size = (DWORD)(boundary - start < sizeof tail ? boundary - start : sizeof tail);
+    if (!read_at(f, boundary - size, tail, size)) return 0;
+    for (unsigned pad = 0; pad <= max_pad; pad++) {
+        if (size < sizeof(*t) + pad || (pad && tail[size - pad] != 0)) break;
+        uint64_t footer = boundary - sizeof(*t) - pad;
+        memcpy(t, tail + size - sizeof(*t) - pad, sizeof(*t));
+        if (!memcmp(t->magic, MAGIC, sizeof t->magic) && t->offset >= start && t->offset < footer &&
+            t->size == footer - t->offset && valid_tag(t->tag)) return 1;
+    }
+    return 0;
+}
 
 static HWND g_win = NULL, g_text = NULL, g_bar = NULL;
 static int g_mcp = 0;
@@ -199,14 +292,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR args, int show) {
     /* 1. 读尾部 + 映射负载 */
     HANDLE f = CreateFileW(exe, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) { fail(L"无法读取程序文件。"); return 2; }
-    LARGE_INTEGER fsz; GetFileSizeEx(f, &fsz);
-    Trailer t; DWORD got = 0;
-    LARGE_INTEGER pos; pos.QuadPart = fsz.QuadPart - (LONGLONG)sizeof t;
-    SetFilePointerEx(f, pos, NULL, FILE_BEGIN);
-    if (!ReadFile(f, &t, sizeof t, &got, NULL) || got != sizeof t || memcmp(t.magic, MAGIC, 8)) {
+    LARGE_INTEGER fsz;
+    Trailer t;
+    if (!GetFileSizeEx(f, &fsz) || fsz.QuadPart < 0 || !read_package_trailer(f, (uint64_t)fsz.QuadPart, &t)) {
         CloseHandle(f); fail(L"程序文件不完整（可能下载未完成），请重新下载。"); return 3;
     }
-    t.tag[sizeof t.tag - 1] = 0;
     wchar_t tag[48];
     MultiByteToWideChar(CP_UTF8, 0, t.tag, -1, tag, 48);
 

@@ -8,7 +8,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .. import config, maintenance, stars
+from .. import config, maintenance, star_audit, stars
 from ..db import get_conn, log_event
 from . import compact, extract
 from .codex_scope import git_root
@@ -45,8 +45,10 @@ def ordinary_key(turn):
 
 
 @contextmanager
-def _db():
+def _db(*, durable: bool = False):
     with get_conn() as db:
+        if durable:
+            db.execute("PRAGMA synchronous=FULL")
         db.execute("""CREATE TABLE IF NOT EXISTS codex_turn_receipts (
             workspace TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
             status TEXT NOT NULL, token TEXT NOT NULL, updated_at REAL NOT NULL, source TEXT NOT NULL,
@@ -147,21 +149,22 @@ def writeback(item, turn, cfg) -> int:
         if not compact.authorized(config.SOUL_DIR, item):
             raise Revoked()
         items = _summaries(turn, cfg)
-        with _db() as db:
+        with _db(durable=True) as db:
             if not compact.authorized(config.SOUL_DIR, item):
                 raise Revoked()
             _move(db, key, token, "preparing", "done")
             for entry in items:
                 stars.add_star(entry["text"], tags=["Codex", "会话压缩"], importance=entry["importance"],
                                source="watch:codex:precompact", session=item.session_id, actor="watch",
-                               classify=False, conn=db, emit=lambda *a, **kw: events.append((a, kw)))
+                               classify=False, conn=db, emit=lambda name, **data: events.append((name, data)))
             if not compact.authorized(config.SOUL_DIR, item):
                 raise Revoked()
+            operation = star_audit.record_batch(db, events)
     except Exception:
         _release(key, token)
         raise
-    for args, kwargs in events:
-        log_event(*args, **kwargs)
+    if operation is not None:
+        star_audit.recover_pending(operation)
     return len(events)
 
 

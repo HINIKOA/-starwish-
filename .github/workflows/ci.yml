@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,6 +40,9 @@ jobs:
           git ls-files -z -- 'web/*.js' ':!web/vendor/**' | while IFS= read -r -d '' file; do
             node --check "$file"
           done
+      - name: Check source launcher dependency bootstrap
+        if: runner.os == 'Linux'
+        run: python -B -X utf8 -m unittest tests.test_source_launcher
       - name: Run isolated Python regressions
         shell: bash
         env:

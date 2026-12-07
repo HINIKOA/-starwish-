@@ -10,7 +10,7 @@ import time
 from contextlib import nullcontext
 from datetime import datetime
 
-from . import archive, config, semantic, stars_retrieval
+from . import archive, config, semantic, star_audit, stars_retrieval
 from .db import (estimate_tokens, fts_query, get_conn, jaccard, log_event,
                  query_terms, tok_string)
 from . import db as _db
@@ -114,9 +114,10 @@ def add_star(content: str, summary: str = "", tags=None, importance: int = 3, so
     h = _hash(content)
     cfg = config.load_config()
     major, minor, _ = organize.metadata({"major": major, "minor": minor})
+    durable_audit = conn is None and emit is None
     emit = emit if emit is not None else log_event
 
-    def existing(c):
+    def existing(c, *, allow_near=True):
         dup = c.execute("SELECT * FROM stars WHERE hash=? AND deleted_at IS NULL AND fused_into IS NULL", (h,)).fetchone()
         if dup:
             return {**to_dict(dup, cfg), "duplicate": True}
@@ -131,48 +132,70 @@ def add_star(content: str, summary: str = "", tags=None, importance: int = 3, so
             r = c.execute("SELECT * FROM stars WHERE id=?", (top,)).fetchone()
             if r and not r["deleted_at"]:
                 return {**to_dict(r, cfg), "duplicate": True}
-        if merge_near:
+        if merge_near and allow_near:
             near = find_near_duplicate(c, content, summary)
             if near is not None:
-                return merge_into(c, near, content, summary, tags, importance, source, cfg, emit=emit)
+                def queue_event(event_type, **data):
+                    star_audit.record(c, event_type, **data)
+
+                return merge_into(c, near, content, summary, tags, importance, source, cfg,
+                                  emit=queue_event if durable_audit else emit)
         return None
 
     if conn is None and classify and (not major or not tags) and maintenance.llm_ready(cfg):
         with get_conn() as c:
-            duplicate = existing(c)
-            if duplicate:
-                return duplicate
+            duplicate = existing(c, allow_near=not durable_audit)
+            operation = star_audit.pending_for(c, duplicate["id"]) if duplicate and durable_audit else None
+        if duplicate:
+            return star_audit.finish(duplicate, operation)
         auto_major, auto_minor, auto_tags = organize.classify_new(content, summary, tags, cfg)
         if not major:
             major, minor = auto_major, auto_minor
         tags = _norm_tags(tags + auto_tags)
 
-    with (get_conn() if conn is None else nullcontext(conn)) as c:
-        if conn is None:
+    event = None
+    operation = None
+    scope = star_audit.transaction() if durable_audit else get_conn() if conn is None else nullcontext(conn)
+    with scope as c:
+        if conn is None and not durable_audit:
             c.execute("BEGIN IMMEDIATE")
         duplicate = existing(c)
         if duplicate:
-            return duplicate
-        now = time.time()
-        cur = c.execute(
-            "INSERT INTO stars(content, summary, tags, created_at, updated_at, importance, source, session, hash, cat_major, cat_minor)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (content, summary, json.dumps(tags, ensure_ascii=False), created_at or now, now, importance,
-             source or "", session or "", h, major, minor),
-        )
-        sid = cur.lastrowid
-        if archive_ref is not None:
-            c.execute("INSERT INTO star_archive_refs VALUES (?, ?, ?, ?, ?)", (sid, *archive_ref))
-        _index(c, sid, content, summary, tags)
-        try:
-            semantic.store(c, sid, f"{summary}\n{content}", cfg)
-        except Exception:
-            pass
-        row = c.execute("SELECT * FROM stars WHERE id=?", (sid,)).fetchone()
-        d = to_dict(row, cfg)
-    emit("star_add", id=sid, content=content, summary=summary, tags=tags, importance=importance,
-              source=source, session=session, created_at=created_at or now, actor=actor, major=major, minor=minor)
-    return d
+            result = duplicate
+            if durable_audit:
+                operation = star_audit.pending_for(c, duplicate["id"])
+        else:
+            result, event = _insert_star(c, cfg, content, summary, tags, importance, source, session,
+                                         created_at, h, major, minor, actor, archive_ref)
+            if durable_audit:
+                operation = star_audit.record(c, "star_add", **event)
+    if event is not None and not durable_audit:
+        emit("star_add", **event)
+    return star_audit.finish(result, operation)
+
+
+def _insert_star(conn, cfg, content, summary, tags, importance, source, session, created_at, content_hash,
+                 major, minor, actor, archive_ref):
+    now = time.time()
+    created_at = created_at or now
+    cur = conn.execute(
+        "INSERT INTO stars(content, summary, tags, created_at, updated_at, importance, source, session, hash, cat_major, cat_minor)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (content, summary, json.dumps(tags, ensure_ascii=False), created_at, now, importance,
+         source or "", session or "", content_hash, major, minor),
+    )
+    sid = cur.lastrowid
+    if archive_ref is not None:
+        conn.execute("INSERT INTO star_archive_refs VALUES (?, ?, ?, ?, ?)", (sid, *archive_ref))
+    _index(conn, sid, content, summary, tags)
+    try:
+        semantic.store(conn, sid, f"{summary}\n{content}", cfg)
+    except Exception:
+        pass
+    row = conn.execute("SELECT * FROM stars WHERE id=?", (sid,)).fetchone()
+    event = dict(id=sid, content=content, summary=summary, tags=tags, importance=importance, source=source,
+                 session=session, created_at=created_at, actor=actor, major=major, minor=minor)
+    return to_dict(row, cfg), event
 
 
 def find_near_duplicate(conn, content: str, summary: str = "", threshold: float = 0.6):
@@ -220,7 +243,7 @@ def get_star(sid: int, include_deleted: bool = True) -> dict | None:
 def update_star(sid: int, **fields) -> dict:
     allowed = {"content", "summary", "tags", "importance"}
     fields = {k: v for k, v in fields.items() if k in allowed and v is not None}
-    with get_conn() as c:
+    with star_audit.transaction() as c:
         r = c.execute("SELECT * FROM stars WHERE id=?", (sid,)).fetchone()
         if not r:
             raise KeyError("星星不存在")
@@ -231,38 +254,47 @@ def update_star(sid: int, **fields) -> dict:
         tags = _norm_tags(fields["tags"]) if "tags" in fields else json.loads(r["tags"])
         imp = max(1, min(5, int(fields.get("importance", r["importance"]))))
         c.execute("UPDATE stars SET content=?, summary=?, tags=?, importance=?, updated_at=?, hash=? WHERE id=?",
-                  (content, summary, json.dumps(tags, ensure_ascii=False), imp, time.time(), _hash(content), sid))
+                  (content, summary, json.dumps(tags, ensure_ascii=False), imp, _db.next_star_change(c), _hash(content), sid))
         if content != r["content"] or summary != r["summary"]:
             c.execute("DELETE FROM star_archive_refs WHERE star_id=?", (sid,))
         _index(c, sid, content, summary, tags)
         _reembed(c, sid, f"{summary}\n{content}")
         new = to_dict(c.execute("SELECT * FROM stars WHERE id=?", (sid,)).fetchone())
-    changes = {k: {"old": old.get(k), "new": new.get(k)} for k in ("content", "summary", "tags", "importance")
-               if old.get(k) != new.get(k)}
-    log_event("star_edit", id=sid, changes=changes)
-    return new
+        changes = {k: {"old": old.get(k), "new": new.get(k)} for k in ("content", "summary", "tags", "importance")
+                   if old.get(k) != new.get(k)}
+        operation = star_audit.record(c, "star_edit", id=sid, changes=changes)
+    return star_audit.finish(new, operation)
 
 
 @soul_guard()
 def adjust_boost(sid: int, factor: float) -> dict:
-    with get_conn() as c:
+    with star_audit.transaction() as c:
         r = c.execute("SELECT boost FROM stars WHERE id=?", (sid,)).fetchone()
         if not r:
             raise KeyError("星星不存在")
         nb = max(0.1, min(5.0, float(r["boost"]) * factor))
-        c.execute("UPDATE stars SET boost=?, updated_at=? WHERE id=?", (nb, time.time(), sid))
-    log_event("star_brighten" if factor > 1 else "star_dim", id=sid, boost=nb)
-    return get_star(sid)
+        c.execute("UPDATE stars SET boost=?, updated_at=? WHERE id=?", (nb, _db.next_star_change(c), sid))
+        operation = star_audit.record(c, "star_brighten" if factor > 1 else "star_dim", id=sid, boost=nb)
+        result = to_dict(c.execute("SELECT * FROM stars WHERE id=?", (sid,)).fetchone())
+    return star_audit.finish(result, operation)
 
 
 @soul_guard()
 def soft_delete(sid: int, restore: bool = False) -> dict:
-    with get_conn() as c:
-        if not c.execute("SELECT 1 FROM stars WHERE id=?", (sid,)).fetchone():
+    with star_audit.transaction() as c:
+        row = c.execute("SELECT deleted_at FROM stars WHERE id=?", (sid,)).fetchone()
+        if row is None:
             raise KeyError("星星不存在")
-        c.execute("UPDATE stars SET deleted_at=? WHERE id=?", (None if restore else time.time(), sid))
-    log_event("star_restore" if restore else "star_soft_delete", id=sid)
-    return get_star(sid)
+        changed = (row["deleted_at"] is not None) == restore
+        if changed:
+            stamp = _db.next_star_change(c)
+            c.execute("UPDATE stars SET deleted_at=?, updated_at=? WHERE id=?",
+                      (None if restore else stamp, stamp, sid))
+            operation = star_audit.record(c, "star_restore" if restore else "star_soft_delete", id=sid)
+        else:
+            operation = star_audit.pending_for(c, sid)
+        result = to_dict(c.execute("SELECT * FROM stars WHERE id=?", (sid,)).fetchone())
+    return star_audit.finish(result, operation)
 
 
 def list_stars(limit: int = 50, offset: int = 0, include_deleted: bool = False, tag: str | None = None) -> list[dict]:

@@ -400,7 +400,10 @@ def run_tool(name: str, a: dict) -> dict:
     if name == "add_star":
         s = stars.add_star(str(a.get("content") or ""), "", a.get("tags") or [], int(a.get("importance") or 3),
                            source="agent", actor="owner", major=a.get("major"), minor=a.get("minor"))
-        return {"ok": True, "star": _brief(s)}
+        result = {"ok": True, "star": _brief(s)}
+        if s.get("audit_pending"):
+            result.update(audit_pending=True, note="记录已保存，审计待补记，请勿重复提交。")
+        return result
     if name == "edit_star":
         sid = int(a["id"])
         fields = {k: a[k] for k in ("content", "tags", "importance") if a.get(k) not in (None, "")}
@@ -417,8 +420,11 @@ def run_tool(name: str, a: dict) -> dict:
         return {"locked": c.get("locked"), "sections": core.sections_of(c)}
     if name == "update_core":
         mode = a.get("mode") if a.get("mode") in ("replace", "append") else "replace"
-        r = core.owner_update({core.norm_section(a["section"]): (str(a["content"]), mode)}, source="panel",
-                              authorized=True, instruction="对话抽屉", note="对话抽屉")
+        try:
+            r = core.owner_update({core.norm_section(a["section"]): (str(a["content"]), mode)}, source="panel",
+                                  authorized=True, instruction="对话抽屉", note="对话抽屉")
+        except core.CoreEditPendingError as exc:
+            return {"ok": True, **exc.result(), "reason": str(exc)}
         return {"applied": r.get("applied"), "proposed": r.get("proposed"), "reason": r.get("reason", "")}
     if name == "propose_core":
         p = core.create_proposal(a["section"], str(a["content"]), reason=str(a.get("reason") or "对话抽屉"), source="agent")

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
+import stat
 import tempfile
 import zipfile
 from datetime import datetime
@@ -254,6 +256,35 @@ def import_chatgpt(data: bytes | str) -> dict:
         res["messages"] += len(msgs)
     log_event("import_chatgpt", **res)
     return res
+
+
+def local_import_root(value: str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError("导入白名单必须填写绝对目录。")
+    root = path.resolve()
+    if not root.is_dir() or root.parent == root:
+        raise ValueError("导入白名单必须是已存在的目录，不能是磁盘根目录。")
+    return root
+
+
+def import_allowed_path(value: str, kind: str, roots: list[str]) -> dict:
+    if not roots:
+        raise PermissionError("请先在个人信息中配置导入目录白名单，或使用文件上传。")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError("本机路径导入需要绝对路径。")
+    target = path.resolve(strict=True)
+    if not any(target.is_relative_to(local_import_root(root)) for root in roots):
+        raise PermissionError("本机路径不在已授权的导入目录内。")
+    if target.is_dir():
+        for parent, directories, files in os.walk(target, followlinks=False):
+            for name in (*directories, *files):
+                item = Path(parent) / name
+                st = item.lstat()
+                if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise PermissionError("导入目录不能包含链接或重解析点。")
+    return import_path(str(target), kind)
 
 
 def import_path(path: str, kind: str = "auto") -> dict:

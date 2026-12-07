@@ -9,9 +9,9 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, Literal, Optional
 
-import hmac
-
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -21,7 +21,7 @@ from . import __version__, agent, archive, datasync, jobs, organize, config, cor
 from .embed import models as embed_models
 from .db import init_db, log_event, read_events
 from .snapshot_guard import soul_guard
-from . import graphflow, mcp_connections
+from . import graphflow, http_access, mcp_connections, star_audit
 from .graphflow_routes import require_local_project, router as graphflow_router
 from .proxy import router as proxy_router
 
@@ -87,6 +87,7 @@ def _embed_boot() -> None:
 async def lifespan(app: FastAPI):
     config.ensure_dirs()
     init_db()
+    star_audit.recover_pending()
     try:
         core.load_core()
     except core.CoreCorruptError as exc:
@@ -126,9 +127,47 @@ app.include_router(proxy_router)
 app.include_router(graphflow_router)
 
 
+@app.middleware("http")
+async def protect_http(request: Request, call_next):
+    path = request.scope["path"].rstrip("/")
+    is_api = path == "/api" or path.startswith("/api/")
+    if is_api or path == "/v1" or path.startswith("/v1/"):
+        host = http_access.validated_host(request)
+        if host is None:
+            return JSONResponse({"detail": "不允许的 HTTP 请求来源。"}, status_code=403)
+        if is_api:
+            cfg = config.load_config()
+            local = http_access.is_local(request, host)
+            if not local and (path == "/api/secrets/unlock" or not http_access.owner_credential(request, cfg)):
+                return JSONResponse({"detail": "请使用本机入口或验证主人身份。", "code": "owner_required"},
+                                    status_code=403)
+            if http_access.owner_required(request.method, path) and not http_access.is_owner(request, cfg):
+                return JSONResponse({"detail": "此操作需要验证主人令牌。", "code": "owner_required"},
+                                    status_code=403)
+    return await call_next(request)
+
+
+@app.exception_handler(UnicodeEncodeError)
+async def _invalid_unicode(_, e):
+    return JSONResponse({"detail": "请求含有不能编码为 UTF-8 的字符。"}, status_code=400)
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid_request(request, e):
+    try:
+        return await request_validation_exception_handler(request, e)
+    except UnicodeEncodeError as exc:
+        return await _invalid_unicode(request, exc)
+
+
 @app.exception_handler(core.CoreLockedError)
 async def _locked(_, e):
     return JSONResponse({"detail": str(e)}, status_code=423)
+
+
+@app.exception_handler(core.CoreEditPendingError)
+async def _core_edit_pending(_, e):
+    return JSONResponse({**e.result(), "detail": str(e)}, status_code=202)
 
 
 @app.exception_handler(core.ConfirmRequiredError)
@@ -315,19 +354,7 @@ LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}
 
 
 def is_owner(request: Request) -> bool:
-    """主人身份：配置了主人令牌 → 必须带对令牌；没配置 → 只信任本机请求。"""
-    cfg = config.load_config()
-    token = (cfg.get("core") or {}).get("owner_token") or ""
-    got = request.headers.get("x-starwish-owner", "")
-    auth = request.headers.get("authorization", "")
-    if auth.lower().startswith("bearer "):
-        got = got or auth[7:].strip()
-    if token:
-        return bool(got) and hmac.compare_digest(got.encode("utf-8"), token.encode("utf-8"))
-    if cfg.get("secrets_encrypted") and (config.load_raw_config().get("core") or {}).get("owner_token"):
-        return False
-    host = request.client.host if request.client else ""
-    return host in LOOPBACK
+    return http_access.is_owner(request, config.load_config())
 
 
 @soul_guard()
@@ -578,8 +605,9 @@ def get_stars(request: Request, limit: int = 50, offset: int = 0, include_delete
 
 @app.post("/api/stars")
 def post_star(s: StarIn, request: Request):
-    return stars.add_star(s.content, s.summary, s.tags, s.importance, s.source, s.session, s.created_at, s.merge_near,
-                          classify=is_owner(request))
+    result = stars.add_star(s.content, s.summary, s.tags, s.importance, s.source, s.session, s.created_at,
+                            s.merge_near, classify=is_owner(request))
+    return JSONResponse(result, status_code=202) if result.get("audit_pending") else result
 
 
 @app.get("/api/stars/map")
@@ -717,10 +745,16 @@ def _consolidate_job(include_classification: bool = False):
                  "errors": (r.get("errors") or []) + classification["errors"]}
             r["ok"] = not r["errors"]
             r.pop("reason", None)
+            for key in ("audit_pending", "audit_operation_id"):
+                r.pop(key, None)
+                if key in classification:
+                    r[key] = classification[key]
             config.update_state(last_consolidate={"t": time.time(), **r})
         j["detail"] = r.get("reason") or f"新增 {r.get('added', 0)}，合并 {r.get('merged', 0)}，提案 {r.get('proposals', 0)}"
         if include_classification:
             j["detail"] += f"，补分类 {r['assigned']}，补标签 {r['tagged']}，待补 {r['pending']}"
+        if r.get("audit_pending"):
+            j["detail"] += "，审计待补记"
         if r.get("errors"):
             j["status"] = "failed"
         return r
@@ -752,17 +786,21 @@ def get_settings():
 
 # ---------------- 模型服务（服务商 / 同步模型 / 检测） ----------------
 def _prov_args(body: dict) -> tuple[str, str, str]:
-    """前端没带 Key（或是掩码）时，用已保存的那一份。"""
+    """Resolve the saved provider before choosing credentials or destination."""
     cfg = config.load_config()
-    p = providers.find(cfg, body.get("id", "")) or {}
-    if not p and body.get("id") == "legacy":
-        p = {"api_key": cfg["llm"].get("api_key", ""), "base_url": cfg["llm"].get("base_url", ""),
-             "protocol": cfg["llm"].get("protocol") or "openai"}
-    key = body.get("api_key") or ""
-    if not key or key.startswith("****"):
-        key = p.get("api_key", "")
-    base = body.get("base_url") or p.get("base_url", "")
-    return base, key, body.get("protocol") or (providers.provider_protocol(p) if p else "openai")
+    provider_id = body.get("id")
+    p = providers.find(cfg, provider_id) if provider_id and provider_id != "legacy" else cfg["llm"]
+    base = p.get("base_url", "").rstrip("/") if p else ""
+    proto = providers.provider_protocol(p) if p else ""
+    if (not base or not isinstance(body.get("base_url", ""), str)
+            or (body.get("base_url") and body["base_url"].rstrip("/") != base)
+            or (body.get("protocol") and body["protocol"] != proto)):
+        raise HTTPException(400, "请先保存服务商的地址和协议，再测试该服务商。")
+    supplied_key = body.get("api_key", "")
+    if not isinstance(supplied_key, str):
+        raise HTTPException(400, "服务商密钥格式不正确。")
+    key = p.get("api_key", "") if not supplied_key or supplied_key.startswith("****") else supplied_key
+    return base, key, proto
 
 
 @app.get("/api/providers/presets")
@@ -791,7 +829,9 @@ def reveal_provider_key(provider_id: str, request: Request):
 
 
 @app.post("/api/providers/models")
-def providers_models(body: dict):
+def providers_models(body: dict, request: Request):
+    if not http_access.is_local(request):
+        raise HTTPException(403, "服务商测试只允许从本机访问。")
     base, key, proto = _prov_args(body or {})
     try:
         return providers.list_models(base, key, proto)
@@ -800,7 +840,9 @@ def providers_models(body: dict):
 
 
 @app.post("/api/providers/check")
-def providers_check(body: dict):
+def providers_check(body: dict, request: Request):
+    if not http_access.is_local(request):
+        raise HTTPException(403, "服务商测试只允许从本机访问。")
     body = body or {}
     effort = "default"
     if body.get("role"):   # 检测某个默认模型
@@ -835,6 +877,11 @@ def put_settings(patch: dict, request: Request):
                 patch[sec].pop(key, None)
     if any(k in patch and not isinstance(patch[k], dict) for k in ("core", "evolve")):
         raise HTTPException(400, "核心记忆或技能设置格式不正确")
+    if "imports" in patch:
+        roots = patch["imports"].get("allowed_roots") if isinstance(patch["imports"], dict) else None
+        if not isinstance(roots, list) or len(roots) > 32 or any(not isinstance(v, str) for v in roots):
+            raise HTTPException(400, "导入白名单必须是最多 32 个绝对目录的列表。")
+        patch["imports"] = {"allowed_roots": [str(importers.local_import_root(v)) for v in roots]}
     if "evolve" in patch or "owner_token" in patch.get("core", {}):
         _need_owner(request)
     if "owner_token" in patch.get("core", {}) and not isinstance(patch["core"]["owner_token"], str):
@@ -917,9 +964,12 @@ async def api_restore(r: RestoreReq):
 
 # ---------------- 导入 ----------------
 @app.post("/api/import/path")
-async def api_import_path(req: ImportPath):
+async def api_import_path(req: ImportPath, request: Request):
+    if not http_access.is_local(request):
+        raise HTTPException(403, "本机路径导入只允许从本机访问。")
     try:
-        return await run_in_threadpool(importers.import_path, req.path, req.kind)
+        roots = config.load_config().get("imports", {}).get("allowed_roots", [])
+        return await run_in_threadpool(importers.import_allowed_path, req.path, req.kind, roots)
     except FileNotFoundError as e:
         raise HTTPException(404, str(e))
 
@@ -1613,8 +1663,8 @@ def api_categories():
 @app.post("/api/stars/{sid}/category")
 def api_star_category(sid: int, body: dict, request: Request):
     _panel_star(sid, request)
-    organize.set_category(sid, str((body or {}).get("major") or ""), str((body or {}).get("minor") or ""))
-    return stars.get_star(sid)
+    result = organize.set_category(sid, str((body or {}).get("major") or ""), str((body or {}).get("minor") or ""))
+    return {**(stars.get_star(sid) or {}), **result}
 
 
 # ---------------- 数据：目录 / 缓存 / 重置 / 备份与恢复 / 增量同步（v0.11.0） ----------------

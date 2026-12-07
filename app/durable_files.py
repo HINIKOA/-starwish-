@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 
@@ -31,8 +32,15 @@ def durable_replace(source: Path, target: Path) -> None:
         move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
         move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
         move.restype = wintypes.BOOL
-        if not move(str(source), str(target), 0x1 | 0x8):  # REPLACE_EXISTING | WRITE_THROUGH
-            raise ctypes.WinError(ctypes.get_last_error())
+        for delay in (0.02, 0.04, 0.08, 0.16, 0.32, 0):
+            if move(str(source), str(target), 0x1 | 0x8):  # REPLACE_EXISTING | WRITE_THROUGH
+                return
+            error = ctypes.get_last_error()
+            if error not in (5, 32, 33):
+                raise ctypes.WinError(error)
+            if not delay:
+                raise ctypes.WinError(error, "文件仍被占用或无权限，请稍后重试")
+            time.sleep(delay)
     else:
         os.replace(source, target)
         sync_directory(target.parent)

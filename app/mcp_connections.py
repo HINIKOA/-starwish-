@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sys
 import threading
 import time
@@ -20,14 +19,9 @@ def launch_config(*, include_project: bool = False) -> dict:
     root = config.APP_DIR
     exe = os.environ.get("STARWISH_EXE")
     script = str(root / "mcp_server.py")
-    uv = shutil.which("uv")
     if exe:
         command, args = exe, ["--mcp"]
         root = Path(exe).parent
-    elif uv and "builds-v0" in Path(sys.prefix).parts:
-        command = uv
-        args = ["run", "--no-project", "--with-requirements", str(root / "requirements.txt"),
-                "--python", sys._base_executable, "python", script]
     else:
         command, args = sys.executable, [script]
     env = {"STARWISH_SOUL_DIR": str(config.SOUL_DIR)}

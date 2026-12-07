@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import suppress
 
+import anyio
 import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -15,18 +17,17 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from . import upstream
-from . import archive, config, core, evolve, stars
+from . import archive, config, core, evolve, http_access, stars
+from .http_read import async_read_with_retry
 
 router = APIRouter()
 
 
 def _check_key(request: Request, cfg: dict) -> None:
-    key = cfg["proxy"].get("proxy_key")
-    if not key:
-        return
+    key = cfg["proxy"].get("proxy_key") or ""
     auth = request.headers.get("authorization", "")
-    if auth != f"Bearer {key}":
-        raise HTTPException(401, "代理密钥不正确（在客户端 API Key 处填写星愿设置里的「代理密钥」）")
+    if not auth.lower().startswith("bearer ") or not http_access.token_matches(auth[7:].strip(), key):
+        raise HTTPException(401, "请配置并提供代理密钥。", headers={"WWW-Authenticate": "Bearer"})
 
 
 def last_user_text(messages: list[dict]) -> str:
@@ -115,13 +116,25 @@ def _models_url(cfg: dict, base: str) -> str:
     return base + "/models"
 
 
+def _connection_error():
+    return JSONResponse({"error": {"message": "上游连接中断，请重试。", "type": "upstream_error"}}, status_code=502)
+
+
+async def _close_upstream(client: httpx.AsyncClient, response: httpx.Response | None) -> None:
+    with anyio.CancelScope(shield=True):
+        try:
+            if response is not None:
+                with suppress(httpx.RequestError, OSError):
+                    await response.aclose()
+        finally:
+            with suppress(httpx.RequestError, OSError):
+                await client.aclose()
+
+
 # ---------------- 主人指令（核心记忆） ----------------
 def _owner_ok(request: Request, cfg: dict) -> bool:
-    """能走到这里说明代理密钥已通过；没设代理密钥时只信任本机请求。"""
-    if cfg["proxy"].get("proxy_key"):
-        return True
-    host = request.client.host if request.client else ""
-    return host in ("127.0.0.1", "::1", "localhost", "testclient")
+    """The proxy credential does not grant owner privileges."""
+    return http_access.owner_credential(request, cfg, allow_bearer=False)
 
 
 def _core_command(body: dict, cfg: dict, request: Request) -> tuple[dict | None, str]:
@@ -180,7 +193,7 @@ async def models(request: Request):
     try:
         base, headers = _upstream(cfg)
         async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.get(_models_url(cfg, base), headers=headers)
+            r = await async_read_with_retry(lambda: client.get(_models_url(cfg, base), headers=headers))
         if r.status_code == 200:
             return JSONResponse(r.json())
     except Exception:
@@ -225,60 +238,87 @@ async def chat_completions(request: Request):
 
     if body.get("stream"):
         client = httpx.AsyncClient(timeout=timeout)
-        req = client.build_request("POST", url, json=payload, headers=headers)
-        r = await client.send(req, stream=True)
-        if injected_effort and r.status_code in (400, 422):
-            await r.aread()
-            if upstream.effort_rejected(r.status_code, r.text):
-                await r.aclose()
-                retry_url, retry_headers, retry_payload = without_effort()
-                req = client.build_request("POST", retry_url, json=retry_payload, headers=retry_headers)
-                r = await client.send(req, stream=True)
-        if r.status_code != 200:
-            data = await r.aread()
-            await r.aclose()
-            await client.aclose()
-            return _err(proto, r.status_code, data, r.headers.get("content-type", "application/json"))
+        r = None
+        handoff = False
+        try:
+            req = client.build_request("POST", url, json=payload, headers=headers)
+            r = await client.send(req, stream=True)
+            if injected_effort and r.status_code in (400, 422):
+                await r.aread()
+                if upstream.effort_rejected(r.status_code, r.text):
+                    await r.aclose()
+                    retry_url, retry_headers, retry_payload = without_effort()
+                    req = client.build_request("POST", retry_url, json=retry_payload, headers=retry_headers)
+                    r = await client.send(req, stream=True)
+            ctype = r.headers.get("content-type", "")
+            if r.status_code != 200:
+                return _err(proto, r.status_code, await r.aread(), ctype or "application/json")
+            is_sse = "text/event-stream" in ctype.lower() or (not ctype and proto == "openai")
+            if not is_sse and proto == "openai":
+                # Upstream ignored stream=true. Buffer before sending headers so a cut remains an HTTP error.
+                data = await r.aread()
+                return Response(data, media_type=ctype, headers=extra,
+                                background=BackgroundTask(_log, cfg, body, "", session, rec))
+            handoff = True
+        except httpx.RequestError:
+            return _connection_error()
+        finally:
+            if not handoff:
+                await _close_upstream(client, r)
         tr = upstream.StreamTranslator(proto, body.get("model", ""))
-        ctype = r.headers.get("content-type", "")
 
         async def gen():
             try:
-                if proto == "openai":
-                    async for chunk in r.aiter_raw():
-                        tr.feed(chunk)
-                        yield chunk
-                elif "text/event-stream" not in ctype:   # 上游忽略了 stream：整包转成流
+                if not is_sse:  # 上游忽略了 stream：整包转成流
                     data = json.loads((await r.aread()) or b"{}")
                     full = upstream.parse(proto, data, body.get("model", ""))
                     msg = full["choices"][0]["message"]
                     tr.text_parts.append(msg.get("content") or "")
+                    tr.done = True
                     yield tr._chunk({"role": "assistant", "content": msg.get("content") or "",
                                      **({"tool_calls": [dict(tc, index=i) for i, tc in enumerate(msg["tool_calls"])]}
                                         if msg.get("tool_calls") else {})}).encode()
                     yield tr._chunk({}, full["choices"][0]["finish_reason"], full.get("usage")).encode()
                     yield b"data: [DONE]\n\n"
                 else:
-                    async for chunk in r.aiter_raw():
-                        for s in tr.feed(chunk):
-                            yield s.encode("utf-8")
-                    for s in tr.finish():
-                        yield s.encode("utf-8")
+                    async for chunk in r.aiter_bytes():
+                        previous = tr.buf
+                        frames = tr.feed(chunk)
+                        if proto == "openai":
+                            # Preserve complete wire frames, not an unterminated JSON fragment.
+                            combined = previous + chunk
+                            forwarded = combined[:len(combined) - len(tr.buf)]
+                            if forwarded:
+                                yield forwarded
+                        else:
+                            for frame in frames:
+                                yield frame.encode("utf-8")
+                        if tr.done:
+                            return
+                        if len(tr.buf) > 8 << 20:
+                            break
+            except (httpx.RequestError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+                pass  # Emit the same terminal error as an EOF without an upstream terminal event.
             finally:
-                await r.aclose()
-                await client.aclose()
+                await _close_upstream(client, r)
+            for frame in tr.interrupted():
+                yield frame.encode("utf-8")
 
         def after():
-            _log(cfg, body, tr.text, session, rec)
+            if tr.done and not tr.failed:
+                _log(cfg, body, tr.text, session, rec)
 
         return StreamingResponse(gen(), media_type="text/event-stream" if proto != "openai" else (ctype or "text/event-stream"),
                                  headers={**extra, "Cache-Control": "no-cache"}, background=BackgroundTask(after))
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        r = await client.post(url, json=payload, headers=headers)
-        if injected_effort and upstream.effort_rejected(r.status_code, r.text):
-            retry_url, retry_headers, retry_payload = without_effort()
-            r = await client.post(retry_url, json=retry_payload, headers=retry_headers)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.post(url, json=payload, headers=headers)
+            if injected_effort and upstream.effort_rejected(r.status_code, r.text):
+                retry_url, retry_headers, retry_payload = without_effort()
+                r = await client.post(retry_url, json=retry_payload, headers=retry_headers)
+    except httpx.RequestError:
+        return _connection_error()
     if r.status_code != 200:
         return _err(proto, r.status_code, r.content, r.headers.get("content-type", "application/json"))
     data = upstream.parse(proto, r.json(), body.get("model", ""))

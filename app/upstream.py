@@ -405,6 +405,7 @@ class StreamTranslator:
         self.tools: dict = {}          # 上游块序号 -> chat 的 tool_calls 序号
         self.started = False
         self.done = False
+        self.failed = False
 
     @property
     def text(self) -> str:
@@ -425,10 +426,6 @@ class StreamTranslator:
         return [self._chunk({"role": "assistant", "content": ""})]
 
     def feed(self, data: bytes) -> list[str]:
-        if self.p == "openai":
-            self.buf += data
-            self._scan_openai()
-            return [data.decode("utf-8", "replace")]
         self.buf += data
         out: list[str] = []
         while b"\n\n" in self.buf or b"\r\n\r\n" in self.buf:
@@ -438,26 +435,28 @@ class StreamTranslator:
                 block, self.buf = self.buf[:j], self.buf[j + 4:]
             else:
                 block, self.buf = self.buf[:i], self.buf[i + 2:]
-            out += self._block(block.decode("utf-8", "replace"))
-        return out
+            text = block.decode("utf-8", "replace")
+            if self.p == "openai":
+                self._scan_openai(text)
+            else:
+                out += self._block(text)
+        return [data.decode("utf-8", "replace")] if self.p == "openai" else out
 
-    def _scan_openai(self):
-        while b"\n" in self.buf:
-            line, self.buf = self.buf.split(b"\n", 1)
-            s = line.decode("utf-8", "replace").strip()
-            if not s.startswith("data:"):
-                continue
-            s = s[5:].strip()
-            if s == "[DONE]":
-                continue
-            try:
-                d = json.loads(s)
-                for c in d.get("choices") or []:
-                    t = (c.get("delta") or {}).get("content")
-                    if isinstance(t, str):
-                        self.text_parts.append(t)
-            except Exception:
-                pass
+    def _scan_openai(self, block: str):
+        data = "\n".join(line[5:].lstrip() for line in block.splitlines() if line.startswith("data:"))
+        if data.strip() == "[DONE]":
+            self.done = True
+            return
+        try:
+            obj = json.loads(data)
+            if obj.get("error"):
+                self.failed = True
+            for choice in obj.get("choices") or []:
+                text = (choice.get("delta") or {}).get("content")
+                if isinstance(text, str):
+                    self.text_parts.append(text)
+        except (ValueError, TypeError, AttributeError):
+            pass
 
     def _block(self, block: str) -> list[str]:
         data = "\n".join(l[5:].lstrip() for l in block.splitlines() if l.startswith("data:"))
@@ -560,8 +559,18 @@ class StreamTranslator:
         if self.done:
             return []
         self.done = True
+        self.failed = True
         err = {"error": {"message": msg, "type": "upstream_error"}}
         return ["data: " + json.dumps(err, ensure_ascii=False) + "\n\n", "data: [DONE]\n\n"]
+
+    def interrupted(self) -> list[str]:
+        """Emit an error instead of synthesizing successful completion after a cut stream."""
+        if self.done:
+            return []
+        if self.failed:  # The OpenAI upstream supplied an error frame but no terminal frame.
+            self.done = True
+            return ["data: [DONE]\n\n"]
+        return self._error("上游流在正常结束前中断，请重试。")
 
     def finish(self) -> list[str]:
         if self.done or self.p == "openai":

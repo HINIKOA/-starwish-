@@ -14,6 +14,7 @@ import time
 import httpx
 
 from . import upstream
+from .http_read import read_with_retry
 
 # 预设服务商（地址取各家官方文档的 OpenAI 兼容地址）
 PRESETS = [
@@ -116,7 +117,7 @@ def list_models(base_url: str, api_key: str, protocol: str = "openai", timeout: 
         try:
             url = upstream.OPENCODE_GO_MODELS if b == upstream.OPENCODE_GO_BASE else b + "/models"
             headers = {**_headers(protocol, api_key), **upstream.opencode_go_headers(b)}
-            r = httpx.get(url, headers=headers, timeout=timeout, follow_redirects=True)
+            r = read_with_retry(lambda: httpx.get(url, headers=headers, timeout=timeout, follow_redirects=True))
             r.raise_for_status()
             data = r.json()
             items = data.get("data", data.get("models", [])) if isinstance(data, dict) else data

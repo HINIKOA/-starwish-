@@ -3,21 +3,24 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
+import sqlite3
 import time
 import uuid
 from contextlib import nullcontext
 from datetime import datetime
 
-from .. import config
+from .. import config, star_audit
 from ..db import get_conn, log_event
-from ..events_io import append_unique_event
+from ..events_io import append_fresh_event, append_unique_event
 from ..snapshot_guard import soul_guard
 from .edit import _merge
-from .store import (SECTIONS, ConfirmRequiredError, CoreCorruptError, CoreLockedError, _load_core,
+from .store import (SECTIONS, ConfirmRequiredError, CoreCorruptError, CoreEditPendingError, CoreLockedError, _load_core,
                     norm_section, render_md, sections_of, write_core, write_core_mirror, write_lock)
 
 
 _DECISION_FIELDS = ("section", "mode", "content", "created_at")
+log = logging.getLogger(__name__)
 
 
 def _expected_proposal(proposal: dict) -> dict:
@@ -52,8 +55,52 @@ def _begin_durable_decision(c) -> None:
     c.execute("BEGIN IMMEDIATE")
 
 
-def recover_pending_decisions() -> dict | None:
-    """Finish a committed approval while excluding competing core edits and restores."""
+def _validate_direct_edit(before: dict, after: dict, events: list) -> None:
+    old = sections_of(before)
+    new = sections_of(after)
+    if len(events) != 1:
+        raise ValueError("expected one direct-edit event")
+    event = events[0]
+    changed = {key for key in old if old[key] != new[key]}
+    if (after["rev"] != before["rev"] + 1 or before["locked"] != after["locked"]
+            or not changed or set(event["changed"]) != changed or event["type"] != "core_change"
+            or event["rev"] != after["rev"] or event["snapshot"] != new
+            or event["before"] != {key: old[key] for key in changed}
+            or event["after"] != {key: new[key] for key in changed}):
+        raise ValueError("direct-edit snapshots and event disagree")
+
+
+def _validate_direct_lock(before: dict, after: dict, events: list) -> None:
+    if (len(events) != 1 or type(after["locked"]) is not bool or before["locked"] == after["locked"]
+            or {**before, "locked": after["locked"]} != after
+            or events[0]["type"] != "core_lock" or events[0]["locked"] != after["locked"]
+            or events[0]["rev"] != after["rev"]):
+        raise ValueError("core lock snapshots and event disagree")
+
+
+_DIRECT_VALIDATORS = {"direct_edit": _validate_direct_edit, "direct_lock": _validate_direct_lock}
+
+
+def _commit_direct_edit(before: dict, after: dict, event: dict, *, kind: str = "direct_edit") -> None:
+    """Persist then deliver under the caller's uninterrupted core write lock."""
+    operation = uuid.uuid4().hex
+    event = dict(event, operation_id=operation)
+    _DIRECT_VALIDATORS[kind](before, after, [event])
+    intent = dict(kind=kind, before=before, after=after, events=[event])
+    with get_conn() as c:
+        _begin_durable_decision(c)
+        _persist_intent(c, intent)
+    try:
+        result = recover_pending_decisions(_fresh_operation=operation)
+        if result is None:
+            raise CoreCorruptError("待恢复的直接核心修改记录不见了")
+    except (OSError, sqlite3.Error, CoreCorruptError) as exc:
+        log.warning("Core edit %s accepted; audit delivery pending (%s)", operation, type(exc).__name__)
+        raise CoreEditPendingError(after["rev"], operation) from exc
+
+
+def recover_pending_decisions(*, _fresh_operation: str | None = None) -> dict | None:
+    """Finish a committed approval or direct edit under the core write lock."""
     with write_lock():
         if not config.DB_PATH.is_file():
             return None
@@ -71,14 +118,20 @@ def recover_pending_decisions() -> dict | None:
                 if not events or any(not isinstance(event, dict) or not isinstance(event.get("operation_id"), str)
                                      or not event["operation_id"] for event in events):
                     raise ValueError("invalid decision audit")
-                _check_pending(c, intent)
+                validator = _DIRECT_VALIDATORS.get(intent.get("kind"))
+                if validator is not None:
+                    validator(before, after, events)
+                elif "kind" not in intent:
+                    _check_pending(c, intent)
+                else:
+                    raise ValueError("unknown core intent kind")
             except CoreCorruptError:
                 raise
             except (KeyError, TypeError, ValueError) as exc:
-                raise CoreCorruptError("待恢复提案记录无效，未覆盖核心记忆") from exc
+                raise CoreCorruptError("待恢复核心变更记录无效，未覆盖核心记忆") from exc
         current = _load_core(require_existing=True)
         if current != before and current != after:
-            raise CoreCorruptError("核心记忆与待恢复提案不一致，未覆盖核心记忆")
+            raise CoreCorruptError("核心记忆与待恢复变更不一致，未覆盖核心记忆")
         if current != after:
             write_core(after)
         try:
@@ -88,9 +141,15 @@ def recover_pending_decisions() -> dict | None:
         if mirror != render_md(after):
             write_core_mirror(after)
         for event in events:
-            append_unique_event(config.EVENTS_PATH, event, event["operation_id"])
+            operation = event["operation_id"]
+            # Only the writer holding the lock since intent creation knows it is the first attempt.
+            append = append_fresh_event if validator is not None and operation == _fresh_operation else append_unique_event
+            append(config.EVENTS_PATH, event, operation)
         with get_conn() as c:
             _begin_durable_decision(c)
+            if validator is not None:
+                c.execute("DELETE FROM core_decision_intent WHERE id=1")
+                return {"rev": after["rev"], "applied": True}
             return _complete_decision(c, intent)
 
 
@@ -132,21 +191,31 @@ def create_proposal(section: str, content: str, reason: str = "", source: str = 
     content = (content or "").strip()
     if not content:
         raise ValueError("提案内容为空")
-    with (get_conn() if conn is None else nullcontext(conn)) as c:
+    durable = conn is None and emit is None
+    operation = None
+    event = None
+    scope = star_audit.transaction() if durable else get_conn() if conn is None else nullcontext(conn)
+    with scope as c:
         dup = c.execute(
             "SELECT id FROM proposals WHERE section=? AND content=? AND status='pending'", (sec, content)
         ).fetchone()
         if dup:
-            return get_proposal(dup["id"], c)
-        cur = c.execute(
-            "INSERT INTO proposals(section, mode, content, reason, source, status, created_at) VALUES (?,?,?,?,?,?,?)",
-            (sec, mode, content, reason or "", source or "", "pending", time.time()),
-        )
-        pid = cur.lastrowid
-        p = get_proposal(pid, c)
-    (emit if emit is not None else log_event)("proposal_create", id=pid, section=sec, mode=mode, content=content,
-                                             reason=reason, source=source)
-    return p
+            p = get_proposal(dup["id"], c)
+            if durable:
+                operation = star_audit.pending_for(c, -dup["id"])
+        else:
+            cur = c.execute(
+                "INSERT INTO proposals(section, mode, content, reason, source, status, created_at) VALUES (?,?,?,?,?,?,?)",
+                (sec, mode, content, reason or "", source or "", "pending", time.time()),
+            )
+            pid = cur.lastrowid
+            p = get_proposal(pid, c)
+            event = dict(id=pid, section=sec, mode=mode, content=content, reason=reason, source=source)
+            if durable:
+                operation = star_audit.record_event(c, "proposal_create", **event)
+    if event is not None and not durable:
+        (emit if emit is not None else log_event)("proposal_create", **event)
+    return star_audit.finish(p, operation)
 
 
 def get_proposal(pid: int, conn=None) -> dict | None:
@@ -195,6 +264,7 @@ def decide_proposal(pid: int, approve: bool, confirm: bool, edited_content: str 
             if not approve:
                 c.execute("UPDATE proposals SET status='rejected', decided_at=? WHERE id=?", (time.time(), pid))
                 result = get_proposal(pid, c)
+                operation = star_audit.record_event(c, "proposal_reject", id=pid)
             else:
                 if not confirm:
                     raise ConfirmRequiredError("批准提案会修改核心记忆，需要 confirm=true")
@@ -204,5 +274,4 @@ def decide_proposal(pid: int, approve: bool, confirm: bool, edited_content: str 
             if result is None:
                 raise CoreCorruptError("已提交的提案恢复记录不见了")
             return result
-        log_event("proposal_reject", id=pid)
-        return result
+        return star_audit.finish(result, operation)

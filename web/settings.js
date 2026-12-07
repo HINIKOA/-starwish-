@@ -662,7 +662,9 @@ function pageProfile(m) {
   </form>`;
   m.innerHTML = card("主人", row("关于主人（核心记忆 · 第二段）", `<a class="sv-link" href="/core?from=profile">去核心记忆编辑 ↗</a>`,
       '<span id="profileOwner">正在加载主人信息…</span>') +
-    row("主人令牌", inp("core.owner_token", "secret", "", "w-m"), "设置后，受保护的操作需要验证令牌；未设置时仅信任本机。")) +
+    row("主人令牌", inp("core.owner_token", "secret", "", "w-m"), "设置后，受保护的操作需要验证令牌；未设置时仅信任本机。") +
+    row("路径导入白名单", `<textarea id="importRoots" class="sv-in" rows="2" placeholder="每行一个绝对目录">${esc((cfg.imports?.allowed_roots || []).join("\n"))}</textarea> <button id="saveImportRoots">保存</button>`,
+      "留空禁止本机路径导入；文件上传不受此目录限制。")) +
     `<details class="sv-card sv-security" ${locked ? "open" : ""}>
       <summary class="sv-card-h">高级安全 <span class="sv-security-state ${locked ? "warn" : encrypted ? "okc" : "muted"}">${securityState}</span></summary>
       <div class="sv-security-body">
@@ -673,6 +675,12 @@ function pageProfile(m) {
       </div>
     </details>`;
   bindAuto(m);
+  m.querySelector("#saveImportRoots").onclick = () => C.safe(async () => {
+    const allowed_roots = m.querySelector("#importRoots").value.split(/\r?\n/).map(v => v.trim()).filter(Boolean);
+    await saveProtectedSettings(C.api, { imports: { allowed_roots } });
+    C.toast("导入目录白名单已保存");
+    await reload();
+  });
   const go = (path, body, msg) => C.safe(async () => {
     await C.api(path, { method: "POST", body }); C.toast(msg); await reload();
     window.dispatchEvent(new Event("starwish-agent-config"));
@@ -784,7 +792,7 @@ function pageMcp(m) {
     </div><div id="mcpSetupFields" role="status">正在读取本机配置…</div>`) +
     card("对话代理", row("自动注入核心记忆 + 相关星星", tog("proxy.inject")) + row("把对话写入归档，供日后整理", tog("proxy.log_to_archive")) +
       row("每轮召回预算（tokens）", inp("proxy.budget_tokens", "number", "", "w-s")) + row("强制模型（可空）", inp("proxy.model_override", "text", "", "w-m")) +
-      row("代理密钥", inp("proxy.proxy_key", "secret", "", "w-m"), "可空；填了则客户端需用它作为 API Key。")) +
+      row("代理密钥", inp("proxy.proxy_key", "secret", "", "w-m"), "未设置时代理拒绝请求。客户端需用同一个密钥作为 API Key。")) +
     `<details class="sv-card"><summary>高级：代理与 REST API</summary>${row("OpenAI 兼容代理", `<code>${o}/v1</code>`, "这是聊天客户端的 API 地址，不是 MCP 地址。")}${row("REST API", `<code>${o}/api</code>`, "供脚本或第三方程序调用，不是 MCP 地址。")}</details>`;
   bindAuto(m);
   const copyPowerShell = m.querySelector("#mcpPowerShellCopy"), powerShellText = m.querySelector("#mcpPowerShellText");
@@ -1079,7 +1087,7 @@ function dataImport(m) {
 function pageCore(m) {
   m.innerHTML = card("核心记忆", row("编辑核心记忆", `<a class="sv-link" href="/core">核心记忆 ↗</a>`, "AI 是谁、主人是谁、主人的喜好。自动通道（整理、对话监控、同步）只能提提案，不会直接改。") +
     row("代理里识别 /核心 指令", tog("core.chat_commands")) + row("识别「记住，以后叫我X」这类原话", tog("core.natural_commands")) +
-    row("MCP 的 update_core 带主人原话时直接生效", tog("core.mcp_owner_edit"), "关掉则全部转为提案。"));
+    row("允许 MCP 验证主人令牌后直接编辑", tog("core.mcp_owner_edit"), "默认关闭；关闭、无令牌或上锁时，修改进入提案。"));
   bindAuto(m);
 }
 

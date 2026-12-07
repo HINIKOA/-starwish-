@@ -74,7 +74,7 @@ class Service:
         from app.server import app
 
         self.server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning",
-                                                    log_config=None))
+                                                    log_config=None, proxy_headers=False))
         self.thread = threading.Thread(target=self.server.run, daemon=True, name="starwish-server")
 
     def start(self, port: int, timeout: float = 30) -> bool:
