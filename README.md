@@ -6,8 +6,6 @@ StarWish is a local memory library for AI assistants. Keep conversations, projec
 
 [Download for Windows](https://github.com/HINIKOA/-starwish-/releases/latest) · [User guide (Chinese)](使用说明书.md) · [Changelog (Chinese)](CHANGELOG.md)
 
-![The StarWish dashboard with its star map, memory totals, and assistant entry point. Shown with demo data.](docs/starwish-overview.webp)
-
 StarWish is an independent Python implementation derived from [星汐 (dsh-xingxi)](https://github.com/Yuuyuko-uu/dsh-xingxi) by **Yuuyuko-uu**. It imports dsh-xingxi archives and adds layered memory recall, approvals for core memory changes, MCP integration, and a local dashboard. See the [attribution and changes](LICENSE-NOTICE.md) and the [upstream license](LICENSE-XINGXI.txt).
 
 The dependencies and permissions below describe the current source. For a packaged release, see its [release notes](CHANGELOG.md).

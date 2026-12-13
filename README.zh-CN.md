@@ -10,8 +10,6 @@
 
 [下载 Windows 版](https://github.com/HINIKOA/-starwish-/releases/latest) · [使用手册](使用说明书.md) · [更新记录](CHANGELOG.md)
 
-![星愿记忆当前主界面：星图、记忆总量与助手入口。画面为演示数据。](docs/starwish-overview.webp)
-
 ## 快速开始
 
 1. 在 [Releases](https://github.com/HINIKOA/-starwish-/releases) 下载 `StarWish-windows-amd64.exe`。把它放在一个可写的文件夹，双击运行。首次启动会解包运行环境，不需要另装 Python。
