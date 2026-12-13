@@ -1,53 +1,55 @@
-# 星愿记忆 StarWish
+# StarWish (星愿记忆)
 
-派生来源：[星汐 dsh-xingxi](https://github.com/Yuuyuko-uu/dsh-xingxi)，原作者 **Yuuyuko-uu**。星愿用 Python 独立实现，兼容导入星汐档案，新增分层记忆召回、核心审批、MCP 与本地面板。详见[改动和署名说明](LICENSE-NOTICE.md)与[星汐许可原文](LICENSE-XINGXI.txt)。
+English · [简体中文](README.zh-CN.md)
 
-给 AI 助手用的本地记忆库。把对话、项目经验和偏好存进一个可备份的「灵魂包」，换模型或客户端时还能继续使用。
+StarWish is a local memory library for AI assistants. Keep conversations, project lessons, and preferences in a portable, backed-up **Soul Pack** so you can carry them with you when you switch models or clients.
 
-本页的依赖与权限说明针对当前源码；[已发布版本](CHANGELOG.md)的行为以对应版本为准。
+[Download for Windows](https://github.com/HINIKOA/-starwish-/releases/latest) · [User guide (Chinese)](使用说明书.md) · [Changelog (Chinese)](CHANGELOG.md)
 
-[下载 Windows 版](https://github.com/HINIKOA/-starwish-/releases/latest) · [使用手册](使用说明书.md) · [更新记录](CHANGELOG.md)
+![The StarWish dashboard with its star map, memory totals, and assistant entry point. Shown with demo data.](docs/starwish-overview.webp)
 
-![星愿记忆当前主界面：星图、记忆总量与助手入口。画面为演示数据。](docs/starwish-overview.webp)
+StarWish is an independent Python implementation derived from [星汐 (dsh-xingxi)](https://github.com/Yuuyuko-uu/dsh-xingxi) by **Yuuyuko-uu**. It imports dsh-xingxi archives and adds layered memory recall, approvals for core memory changes, MCP integration, and a local dashboard. See the [attribution and changes](LICENSE-NOTICE.md) and the [upstream license](LICENSE-XINGXI.txt).
 
-## 快速开始
+The dependencies and permissions below describe the current source. For a packaged release, see its [release notes](CHANGELOG.md).
 
-1. 在 [Releases](https://github.com/HINIKOA/-starwish-/releases) 下载 `StarWish-windows-amd64.exe`。把它放在一个可写的文件夹，双击运行。首次启动会解包运行环境，不需要另装 Python。
-2. 在「设置 → 模型服务」添加服务商并检测，再到「默认模型」选择对话、整理或识图模型。只做本地浏览、导入和关键词检索时，可以先不配模型。
-3. 在首页点「新星」添加一条记忆，或用「导入」载入已有材料。随后用上方搜索框找回它，或接入你的 AI 客户端。
+## Quick start
 
-## 接入 AI 客户端
+1. Download `StarWish-windows-amd64.exe` from [Releases](https://github.com/HINIKOA/-starwish-/releases), put it in a writable folder, and double-click it. The first launch extracts the bundled runtime. No separate Python installation is needed.
+2. In **Settings → Model Services** (设置 → 模型服务), add and test a provider, then choose default models for chat, organization, or image understanding. You can browse, import, and search by keyword locally without configuring a model.
+3. On the home screen, choose **New Star** (新星) to add a memory, or **Import** (导入) to bring in existing material. Find it again with the search box or connect your AI client.
 
-| 方式 | 怎么接 |
+## Connect an AI client
+
+| Option | Setup |
 | --- | --- |
-| MCP | 在客户端添加本地 stdio 服务，命令填 exe 的绝对路径，参数填 `--mcp`。源码版使用 `python mcp_server.py`。 |
-| OpenAI 兼容代理 | 先在设置中配置「代理密钥」，再把客户端指向星愿的 `/v1` 端点，并将代理密钥填为 API Key。未设置代理密钥时拒绝代理请求；它与主人令牌不同。地址以本机启动时显示的为准。 |
-| 网页面板 | 不接客户端也可以手动浏览、搜索、导入、备份记忆，并使用内置星愿助手。 |
+| MCP | Add a local stdio server in your client. Use the executable's absolute path as the command and `--mcp` as the argument. For a source checkout, use `python mcp_server.py`. |
+| OpenAI-compatible proxy | Set a proxy key in StarWish, then point your client at StarWish's `/v1` endpoint and use the proxy key as the API key. The proxy rejects requests when no proxy key is configured. This key is separate from the owner token. Use the address shown when StarWish starts. |
+| Web dashboard | Browse, search, import, and back up memories, or use the built-in StarWish assistant without connecting a separate client. |
 
-优先用 MCP：助手可先看记忆索引，再按预算取摘要，只在需要时读全文。客户端不支持 MCP 时，再考虑代理。不同客户端的配置示例见[使用手册](使用说明书.md)。
+Use MCP when your client supports it. The assistant can check the memory index, retrieve summaries within a budget, and read full entries only when needed. Use the proxy if your client does not support MCP. See the [user guide](使用说明书.md) for client setup examples.
 
-当前 MCP 注册 43 个工具：13 个记忆／技能工具和 30 个源码世界工具。后者的工作区授权、编辑与测试审批不由工具注册自动授予。核心修改默认只提案；只有显式开启 MCP 直接编辑、配置主人令牌并在该次调用中验证 `owner_token`，直接改写才可能生效，锁定仍优先。不要将主人令牌写进聊天内容或公开示例。
+The current MCP server registers 43 tools: 13 for memory and skills, and 30 for source-code workflows. Registering the latter does not grant workspace access or approval to edit or run tests. Changes to core memory are proposals by default. Direct MCP edits can take effect only if explicitly enabled, an owner token is configured, and `owner_token` is validated for that call. Locks still take precedence. Never put the owner token in a chat or a public example.
 
-## 可以用它做什么
+## What you can do
 
-| 模块 | 用途 |
+| Feature | What it does |
 | --- | --- |
-| 星图和检索 | 用星图浏览记忆、查看总 token 估算；按关键词或语义找回内容。 |
-| 核心记忆 | 保存身份、称呼和长期偏好。后台整理只提案，批准后才写入核心；可查看历史和撤销。 |
-| 对话归档和技能库 | 按客户端配置归纳对话，沉淀可复用的步骤；技能变更可审查和回滚。 |
-| 宇宙之眼 | 选择屏幕、窗口或摄像头与助手一起看。图像默认不保存，识图模型可独立选择。 |
-| 备份与恢复 | 创建本地快照，也可配置 WebDAV。恢复前会先留下当前数据的备份。 |
+| Star map and search | Browse memories on the star map, see an estimated total token count, and search by keyword or meaning. |
+| Core memory | Store identity details, preferred names, and long-term preferences. Background organization proposes changes; only approved changes are written to core memory. Review or undo past changes. |
+| Conversation archive and skill library | Summarize conversations according to your client settings and save reusable steps. Review or roll back skill changes. |
+| Cosmic Eye (宇宙之眼) | Share a screen, window, or camera view with the assistant. Images are not saved locally by default, and you can choose a separate vision model. |
+| Backup and restore | Create local snapshots or configure WebDAV. StarWish backs up your current data before a restore. |
 
-## 数据和隐私
+## Data and privacy
 
-- `soul/` 保存记忆、核心设定、归档、技能与配置。换电脑前先退出星愿，再备份或复制该目录。不要让多台机器同时读写同一个网盘目录。
-- 星愿本身在本机运行。使用外部模型时，相关提示、召回内容或本轮画面会发送给所选服务商。共享灵魂包前请先排查私密记忆和 API 密钥；启用 WebDAV 时建议配置备份口令。
-- 本机路径导入默认需要先在「个人信息 → 路径导入白名单」列出允许的目录；普通文件上传不要求开放本机目录。
-- 不建议把本地面板直接暴露到公网。升级时，如果网页端和 MCP 共用一个灵魂包，请先退出两者，再一起升级。
+- `soul/` holds memories, core settings, archives, skills, and configuration. Close StarWish before backing up or copying this directory to another computer. Do not let multiple computers write to the same synced directory.
+- StarWish runs locally. When you use an external model, relevant prompts, retrieved memories, or images for that turn are sent to the selected provider. Check for private memories and API keys before sharing a Soul Pack. If you use WebDAV, set a backup passphrase.
+- To import from a local path, first add its directory to the path-import allowlist under **Personal Information** (个人信息). Regular file uploads do not require allowlisting a local directory.
+- Do not expose the local dashboard directly to the internet. If the web app and MCP share a Soul Pack, close both before upgrading.
 
-## 源码运行
+## Run from source
 
-源码版需要 **Python 3.11 或更新版本**。Windows 便携版仍使用随包的 Python 3.12，无需另装 Python。Windows 源码版可用：
+The source version requires **Python 3.11 or later**. The portable Windows release bundles Python 3.12, so you do not need to install Python separately. To run from source on Windows:
 
 ```powershell
 py -3.11 -m venv .venv
@@ -55,8 +57,8 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe run.py --no-browser
 ```
 
-默认监听本机 `127.0.0.1:7860`；macOS / Linux 也可用 `./start.sh` 自动创建并按锁安装 `.venv`，源码 MCP 脚本 `./mcp.sh` 使用同一环境。若原 `.venv` 使用 Python 3.10，将它改名备份后重建。源码客户端配置使用已按锁安装的解释器，不再临时解析未锁依赖。构建、模块说明和维护资料见[项目说明](项目说明.md)。
+StarWish listens on `127.0.0.1:7860` by default. On macOS and Linux, `./start.sh` creates `.venv` and installs the locked dependencies. The `./mcp.sh` launcher uses the same environment. If your existing `.venv` uses Python 3.10, rename it as a backup before recreating it. Point source-based client configurations at the interpreter with the locked dependencies installed so the client does not resolve unpinned dependencies at startup. See the [project notes (Chinese)](项目说明.md) for build, module, and maintenance details.
 
-## 致谢与许可
+## Credits and license
 
-档案格式和星图理念来自 [星汐 dsh-xingxi](https://github.com/Yuuyuko-uu/dsh-xingxi)。星愿是独立实现，可导入星汐档案。见[许可说明](LICENSE-NOTICE.md)和[星汐许可原文](LICENSE-XINGXI.txt)。
+The archive format and star map concept come from [星汐 (dsh-xingxi)](https://github.com/Yuuyuko-uu/dsh-xingxi). StarWish is an independent implementation that can import dsh-xingxi archives. See the [license notice](LICENSE-NOTICE.md) and [upstream license](LICENSE-XINGXI.txt).
