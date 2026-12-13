@@ -1,0 +1,45 @@
+/* Interface language controls are independent of application workflows. */
+.sw-language-control {
+  display: inline-block;
+  width: max-content;
+  max-width: 100%;
+  padding: 3px 7px !important;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  vertical-align: middle;
+  white-space: normal;
+}
+#swLanguageDialog {
+  max-width: min(29rem, calc(100vw - 2rem));
+  box-sizing: border-box;
+  padding: 1.5rem;
+  border-radius: 16px;
+  background: var(--panel, #161d30);
+  border: 1px solid var(--line, #53627f);
+  color: var(--text, #eef2ff);
+}
+#swLanguageDialog::backdrop { background: rgba(3, 6, 13, .78); }
+#swLanguageDialog h2 { margin: 0; }
+#swLanguageDialog h2 span { display: block; }
+.sw-language-actions { display: flex; flex-wrap: wrap; gap: .6rem; }
+.sw-language-actions button { flex: 1 1 8rem; min-height: 44px; }
+html[lang=en] button:not(:empty),
+html[lang=en] .graphflow-entry {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal !important;
+  overflow-wrap: anywhere;
+}
+html[lang=en] :is(.sv-item, .sv-row-l, .sv-card-h, .gf-field) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+html[lang=en] #topbar nav { min-width: 0; }
+html[lang=en] #topbar nav > :is(button, a) { flex-shrink: 0; }
+@media (max-width: 820px) {
+  html[lang=en] .ctop { flex-wrap: wrap; }
+}
+html[lang=en] #topbar .brand small { display: none; }
+html[lang=en] .sw-language-control { margin-inline-start: .4rem; }
+html[lang=en] #drawer { z-index: 31; }

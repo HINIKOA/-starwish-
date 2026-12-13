@@ -13,6 +13,7 @@ The dependencies and permissions below describe the current source. For a packag
 ## Quick start
 
 1. Download `StarWish-windows-amd64.exe` from [Releases](https://github.com/HINIKOA/-starwish-/releases), put it in a writable folder, and double-click it. The first launch extracts the bundled runtime. No separate Python installation is needed.
+   On first launch, choose Simplified Chinese or English for the interface. Use the language button in the header to change it later.
 2. In **Settings → Model Services** (设置 → 模型服务), add and test a provider, then choose default models for chat, organization, or image understanding. You can browse, import, and search by keyword locally without configuring a model.
 3. On the home screen, choose **New Star** (新星) to add a memory, or **Import** (导入) to bring in existing material. Find it again with the search box or connect your AI client.
 

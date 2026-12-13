@@ -13,14 +13,14 @@ else:
 
 
 APP_INPUTS = ("app", "web", "assets", "desktop.py", "run.py", "mcp_server.py", "requirements.txt",
-              "README.md", "CHANGELOG.md", "LICENSE", "LICENSE-NOTICE.md", "LICENSE-XINGXI.txt", "项目说明.md", "使用说明书.md")
+              "README.md", "README.zh-CN.md", "CHANGELOG.md", "LICENSE", "LICENSE-NOTICE.md", "LICENSE-XINGXI.txt", "项目说明.md", "使用说明书.md")
 PUBLIC_DOCS = frozenset({
     "graphflow-roadmap.md", "screenshot-core.png", "screenshot-drawers.png", "screenshot-eye.png",
     "screenshot-map-grown.png", "screenshot-map-start.png", "screenshot-settings-appearance.png",
     "screenshot-settings-data.png", "screenshot-settings-defaults.png", "screenshot-settings-providers.png",
     "screenshot-skills-detail.png", "screenshot-skills-list.png", "screenshot-skills.png", "starwish-overview.webp",
 })
-_USER_DOCS = ("README.md", "项目说明.md", "使用说明书.md", "CHANGELOG.md")
+_USER_DOCS = ("README.md", "README.zh-CN.md", "项目说明.md", "使用说明书.md", "CHANGELOG.md")
 _DEV_HEADINGS = ("测试", "自测", "尚未实测")
 _DEV_LINES = re.compile(r"测试|测过|实测|自测|tests?/|_test\.py|\d+/\d+ 通过|模拟上游|模拟源|模拟接口|内存替身|实机|验证|沙箱")
 _BYTECODE = shutil.ignore_patterns("__pycache__", "*.pyc")
